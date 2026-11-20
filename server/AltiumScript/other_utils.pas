@@ -460,6 +460,10 @@ begin
        (CommandName = 'get_project_info') or
        (CommandName = 'get_project_components') or
        (CommandName = 'get_erc_violations') or
+       (CommandName = 'get_installed_libraries') or
+       (CommandName = 'install_library') or
+       (CommandName = 'uninstall_library') or
+       (CommandName = 'get_library_links') or
        (CommandName = 'focus_document') or
        (CommandName = 'get_eco_source') or
        (CommandName = 'get_eco_target') or

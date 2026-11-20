@@ -56,6 +56,22 @@
       "description": "Compile a project (the focused one, or one by path) in memory and list ERC/compiler violations by level"
     },
     {
+      "name": "get_installed_libraries",
+      "description": "List the libraries installed in Altium with their kind, whether the file exists, and whether it is on a network/shared drive"
+    },
+    {
+      "name": "install_library",
+      "description": "Install a .SchLib, .PcbLib, .IntLib or .DbLib in Altium"
+    },
+    {
+      "name": "uninstall_library",
+      "description": "Remove a library from Altium's Installed list (the file is not touched)"
+    },
+    {
+      "name": "check_library_links",
+      "description": "Resolve every part's footprint against the installed libraries, count the libraries the design uses, and compare the board's footprints and footprint libraries with the schematic's"
+    },
+    {
       "name": "preview_eco",
       "description": "Show what Update PCB would change (components, nets, classes, rooms) between the compiled project and its board, without running it"
     },

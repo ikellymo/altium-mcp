@@ -1891,6 +1891,14 @@ begin
             Result := ExecuteGetProjectComponents(RequestData);
         'get_erc_violations':
             Result := ExecuteGetERCViolations(RequestData);
+        'get_installed_libraries':
+            Result := GetInstalledLibraries(ROOT_DIR);
+        'install_library':
+            Result := SetLibraryInstalled(ROOT_DIR, RequestText(RequestData, 'path', ''), True);
+        'uninstall_library':
+            Result := SetLibraryInstalled(ROOT_DIR, RequestText(RequestData, 'path', ''), False);
+        'get_library_links':
+            Result := GetLibraryLinks(ROOT_DIR, RequestText(RequestData, 'project_path', ''));
         'get_eco_source':
             Result := GetEcoSource(RequestText(RequestData, 'project_path', ''));
         'get_eco_target':

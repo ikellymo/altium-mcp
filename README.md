@@ -147,6 +147,11 @@ The server provides several tools to interact with Altium Designer:
 - `get_board_summary`: Fabrication-oriented summary of the focused PCB in mm: board outline (bounding box, size, vertices) and origin, dimension objects, vias by hole size, components per side, primitive counts per layer (free vs. inside components, e.g. to see which mechanical layers hold the assembly outlines) and the free texts on both overlays.
 - `get_component_primitives`: Every primitive of the given components with its layer (pads with size and solder/paste mask expansion, arcs, tracks, texts). Catches footprints that were flipped to the bottom side but kept part of their copper or mask opening on the top (e.g. fiducials).
 
+### Libraries
+- `get_installed_libraries`: The libraries installed in Altium, in order, with kind, whether the file exists, component count (symbol and integrated libraries) and whether the file is on a network or shared drive (a UNC path or mapped drive, such as a Parallels share).
+- `install_library` / `uninstall_library`: Add a `.SchLib`, `.PcbLib`, `.IntLib` or `.DbLib` to Altium's Installed list, or remove one (the file itself is not touched).
+- `check_library_links`: Compile the project in memory and resolve every component's footprint against the installed libraries the way Altium does (physical designators, so each channel of a multi-channel design is checked). Reports which libraries the design really uses, footprints that resolve nowhere, footprint links pinned to a library path, symbols placed from libraries no longer installed and, with the board open, board components missing from the schematic (or the reverse), footprints that differ, and footprint libraries the board names that are not installed. Run it after moving parts between libraries or changing installed libraries.
+
 ### Component Information
 - `get_all_designators`: Get a list of all component designators in the current board
 - `get_all_component_property_names`: Get a list of all available component property names

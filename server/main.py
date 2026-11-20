@@ -156,7 +156,7 @@ MUTATING_COMMANDS = {
     "create_net_class", "create_schematic_symbol", "set_component_position",
     "move_components", "place_components", "create_symbols_batch", "build_circuit",
     "create_footprints_batch", "layout_duplicator", "layout_duplicator_apply",
-    "run_output_jobs", "create_pcb_footprint",
+    "run_output_jobs", "create_pcb_footprint", "install_library", "uninstall_library",
 }
 
 # Present while a script the MCP launched is stuck (paused in Altium's
@@ -8109,6 +8109,131 @@ async def get_erc_violations(ctx: Context, compile: bool = True, project_path: s
         return json.dumps({"success": False, "error": error})
     return await _simple_command("get_erc_violations", {"compile": compile, "project_path": project_path},
                                  "ERC violations")
+
+
+def _library_path_arg(path: str):
+    """A library tool's path in its long form, and an error ('' when fine)."""
+    if not path:
+        return "", "path is needed: the full path of a .SchLib, .PcbLib, .IntLib or .DbLib"
+    full = long_path(path)
+    if not full.lower().endswith((".schlib", ".pcblib", ".intlib", ".dblib", ".svndblib", ".pcb3dlib")):
+        return full, f"not a library file: {path}"
+    return full, ""
+
+
+@_tool(read_only=True)
+async def get_installed_libraries(ctx: Context) -> str:
+    """
+    List the libraries installed in Altium (the Components panel's
+    Installed list), in Altium's order.
+
+    Each entry gives the path, whether the file exists, its kind (schlib,
+    pcblib, intlib, ...), its drive ("local", "network" for a UNC path or a
+    mapped/shared drive such as a Parallels X: share, "unknown") and, for
+    symbol and integrated libraries, the number of components. The result
+    also counts the libraries on network drives and those missing on disk.
+
+    Returns:
+        str: JSON with count, on_network_drive, missing_on_disk and
+             libraries [{path, exists, kind, drive, components?}]
+    """
+    import library_check
+
+    data, error = await _bridge_json("get_installed_libraries", {})
+    if data is None:
+        return json.dumps({"success": False, "error": f"Failed to list installed libraries: {error}"})
+    return json.dumps(library_check.annotate_installed(data), indent=2, ensure_ascii=False)
+
+
+@_tool()
+async def install_library(ctx: Context, path: str) -> str:
+    """
+    Install a library in Altium (adds it to the Components panel's
+    Installed list). Installing one that is installed already changes
+    nothing. Symbols that link to footprints by name with no library path
+    then find their footprints in it.
+
+    Args:
+        path (str): Full path of the .SchLib, .PcbLib, .IntLib or .DbLib.
+
+    Returns:
+        str: JSON with path, changed, installed and installed_count
+    """
+    full, error = _library_path_arg(path)
+    if error:
+        return json.dumps({"success": False, "error": error})
+    if not os.path.isfile(full):
+        return json.dumps({"success": False, "error": f"Library not found: {path}"})
+    return await _simple_command("install_library", {"path": full}, "library install")
+
+
+@_tool()
+async def uninstall_library(ctx: Context, path: str) -> str:
+    """
+    Remove a library from Altium's Installed list (the file is not
+    touched). Uninstalling one that is not installed changes nothing. Run
+    check_library_links afterwards: parts whose footprints only that
+    library held no longer resolve.
+
+    Args:
+        path (str): The installed library's path, as get_installed_libraries
+            lists it.
+
+    Returns:
+        str: JSON with path, changed, installed and installed_count
+    """
+    full, error = _library_path_arg(path)
+    if error:
+        return json.dumps({"success": False, "error": error})
+    return await _simple_command("uninstall_library", {"path": full}, "library uninstall")
+
+
+@_tool(read_only=True)
+async def check_library_links(ctx: Context, project_path: str = "", include_components: bool = False,
+                              limit: int = 200) -> str:
+    """
+    Check where a project's parts come from: compile the project in memory
+    (nothing is saved) and, for every component (physical designators, so
+    each channel of a multi-channel design), resolve its footprint the way
+    Altium does, against the installed libraries. With the project's board
+    open in Altium it also compares the board's components with the
+    schematic's and checks the footprint libraries the board names.
+
+    Use it after moving parts between libraries, installing or uninstalling
+    libraries, or before an Update PCB, to see what would break.
+
+    Issues: footprint_not_found, no_footprint, footprint_path_pinned (the
+    link names a library path instead of resolving by name),
+    symbol_library_not_installed, not_on_pcb, not_in_schematic,
+    footprint_differs, pcb_library_not_installed.
+
+    Args:
+        project_path (str): Full path of the .PrjPcb (default: the focused
+            project; a script tab having focus makes that the script
+            project, so give the path when unsure).
+        include_components (bool): Also return every component's links.
+        limit (int): Most issues to list (all are counted).
+
+    Returns:
+        str: JSON with components, pcb_components, libraries (usage counts:
+             symbol, footprint_found_in, pcb_footprint_library), problems
+             (count per issue), issues_total and issues
+             [{designator, issue, detail}]
+    """
+    import library_check
+
+    project_path, error = _project_path(project_path)
+    if error:
+        return json.dumps({"success": False, "error": error})
+    links, error = await _bridge_json("get_library_links", {"project_path": project_path})
+    if links is None:
+        return json.dumps({"success": False, "error": f"Failed to read library links: {error}"})
+    installed, error = await _bridge_json("get_installed_libraries", {})
+    if installed is None:
+        return json.dumps({"success": False, "error": f"Failed to list installed libraries: {error}"})
+    paths = [lib.get("path", "") for lib in installed.get("libraries", [])]
+    return json.dumps(library_check.summarize(links, paths, include_components, limit), indent=2,
+                      ensure_ascii=False)
 
 
 @_tool(read_only=True)
