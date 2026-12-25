@@ -19,7 +19,7 @@ part Altium placed itself:
     alternatives), found through the libraries like any DbLib footprint;
   * the key as the comment, unless the row has a Comment column.
 
-Only Excel (.xlsx) tables are read, with the standard library: the file is
+Excel (.xlsx) tables are read here, with the standard library: the file is
 a zip of XML. A cell is read as Altium's Excel driver gives it: a percent
 format as a percentage, and decimals with the Windows decimal separator
 (on a decimal-comma system, 0,5%). A table is a sheet name with '$', quoted
@@ -29,6 +29,9 @@ table by the sheet name, so the quoting of either does not matter.
 A symbol library named in a row is looked up next to the DbLib and on its
 search path, and below them only when the DbLib asks for sub-directories
 (SearchSubDirectories=1), a bounded number of folders deep.
+
+Any other database (SQL Server, Access) is read through the DbLib's ADO
+ConnectionString by dblib_query, which also searches the rows.
 """
 import configparser
 import ctypes
@@ -126,7 +129,8 @@ def read_dblib(path: str) -> dict:
                 "field": o.get("FieldNameOnly", ""), "parameter": o.get("ParameterName", ""),
                 "visible": o.get("VisibleOnAdd", "False") == "True", "key": o.get("FieldType") == "0",
                 "add": _int(o.get("AddMode"), ADD_DEFAULT) or add_default})
-    return {"path": str(p), "name": p.name, "database": db, "tables": tables, "fields": fields,
+    return {"path": str(p), "name": p.name, "database": db, "connection": links.get("ConnectionString", ""),
+            "tables": tables, "fields": fields,
             "search_path": links.get("LibrarySearchPath", ""), "add": add_default,
             "search_subdirectories": links.get("SearchSubDirectories", "0") == "1"}
 
@@ -270,7 +274,9 @@ def find_part(lib: dict, part: str, table: Optional[str] = None) -> Tuple[str, D
     """(table, row) of the part whose key is `part`, in `table` or any
     enabled table."""
     if not lib["database"].lower().endswith((".xlsx", ".xlsm")):
-        raise DbLibError(f"only Excel tables can be read; this DbLib uses {lib['database']}")
+        # SQL Server, Access, ...: through the DbLib's connection string
+        import dblib_query
+        return dblib_query.lookup(lib, part, table)
     tables = lib["tables"]
     if table:
         tables = [t for t in tables if sheet_name(t).lower() == sheet_name(table).lower()]
@@ -356,10 +362,15 @@ def place_operation(op: dict) -> dict:
         return value
 
     def system(name):
+        # 'Footprint Ref2' and 'Footprint Ref 2' are the same field
+        squash = lambda s: s.replace(" ", "").lower()
         for field, m in maps.items():
-            if m["parameter"].lower() == f"[{name}]".lower():
+            if squash(m["parameter"]) == squash(f"[{name}]"):
                 return checked(field).strip()
-        return checked(name).strip()
+        for field in row:
+            if squash(field) == squash(name):
+                return checked(field).strip()
+        return ""
 
     symbol, library = system("Library Ref"), system("Library Path")
     if not symbol or not library:

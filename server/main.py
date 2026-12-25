@@ -30,6 +30,9 @@ import label_blocks
 import script_bundle
 import pcblib_file
 import uuid
+import mcp_extras
+import call_timing
+import library_file
 
 from altium_files import long_path, read_altium_text, spec_with_long_library, write_altium_text
 from exchange_lock import ExchangeLock
@@ -92,6 +95,23 @@ logging.basicConfig(
     handlers=_log_handlers
 )
 logger = logging.getLogger("AltiumMCPServer")
+
+# Every command that may change a design is appended here (get_action_log)
+ACTION_LOG = _data_dir() / "action_log.jsonl"
+# Every tool call, timed, with the goal it served (set_goal, get_timing_report)
+CALL_TIMING_LOG = _data_dir() / "call_timing.jsonl"
+call_timing.configure(CALL_TIMING_LOG)
+# The last bridge command of any server on this machine: written when it
+# starts and again when it ends, so a hung Altium names its command
+LAST_COMMAND_FILE = _data_dir() / "last_command.json"
+# The installed libraries as Altium last listed them, for the offline checks
+INSTALLED_CACHE = _data_dir() / "installed_libraries.json"
+# Script results too long to return inline (run_altium_script)
+RESULTS_DIR = _data_dir() / "results"
+# Long calls run as background jobs (get_job)
+JOBS = mcp_extras.Jobs()
+# Step log of the sandbox run in progress, for get_job progress
+_SANDBOX_RUN: Dict[str, Any] = {"log": None}
 
 LEGACY_CONFIG_FILE = MCP_DIR / "config.json"
 CONFIG_FILE = _data_dir() / "config.json"
@@ -229,7 +249,12 @@ def _tool(read_only: bool = False):
     default mcp would infer an output schema from "-> str" and send every
     result twice, once more as structuredContent.
     """
-    return mcp.tool(annotations=READ_ONLY if read_only else None, structured_output=False)
+    register = mcp.tool(annotations=READ_ONLY if read_only else None, structured_output=False)
+
+    def decorate(fn):
+        # Each call is timed into CALL_TIMING_LOG (call_timing.timed keeps the signature)
+        return register(call_timing.timed(fn))
+    return decorate
 
 class AltiumConfig:
     def __init__(self):
@@ -484,6 +509,7 @@ class AltiumBridge:
         # within this server by the asyncio lock, and against other servers
         # using the same exchange folder by the file lock
         self._command_lock = asyncio.Lock()
+        self.current_command = None
         self._exchange_lock = ExchangeLock(EXCHANGE_DIR / "bridge.lock")
         # Set for one command (under the command lock): let Altium keep the
         # foreground it takes for it, for a capture that needs Altium in front
@@ -522,7 +548,8 @@ class AltiumBridge:
 
     async def execute_command(self, command: str, params: Dict[str, Any], timeout: float = RESPONSE_TIMEOUT,
                               watcher: Optional[Callable[[asyncio.Event], Awaitable[None]]] = None,
-                              leave_altium_in_front: bool = False) -> Dict[str, Any]:
+                              leave_altium_in_front: bool = False,
+                              log_extra: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         """Execute a command in Altium via the bridge script.
 
         watcher, if given, runs beside the command while it holds the locks
@@ -537,6 +564,12 @@ class AltiumBridge:
         Altium takes the foreground for every command; it is given back to
         whoever had it (foreground_guard.py) unless leave_altium_in_front.
         """
+        job = JOBS.active()
+        if job and not mcp_extras.IN_JOB.get():
+            # Fail fast instead of queueing behind a background job: a queued
+            # call would outlast the client's timeout and look like a hang
+            return {"success": False, "error": mcp_extras.busy_error(job)}
+        started = time.time()
         async with self._command_lock:
             problem = await self.ensure_paths()
             if problem:
@@ -555,14 +588,27 @@ class AltiumBridge:
                 if await asyncio.to_thread(sandbox.altium_hung):
                     return {"success": False, "error": ALTIUM_HUNG_ERROR}
                 self._leave_altium_in_front = leave_altium_in_front
+                self.current_command = {"command": command, "since": started,
+                                        "documents": mcp_extras.documents_in(params)}
+                mcp_extras.write_last_command(LAST_COMMAND_FILE, command, params, started)
                 if watcher is None:
                     response = await self._execute_command_locked(command, params, timeout)
                 else:
                     response = await self._execute_watched(command, params, timeout, watcher)
             finally:
+                self.current_command = None
                 self._leave_altium_in_front = False
                 self._exchange_lock.release()
-        return _lift_failed_result(response)
+        response = _lift_failed_result(response)
+        seconds = round(time.time() - started, 1)
+        mcp_extras.end_last_command(LAST_COMMAND_FILE, command, started, response)
+        record = {"command": command, "documents": mcp_extras.documents_in(params),
+                  "changes": _is_mutating(command, params),
+                  "success": bool(response.get("success")), "seconds": seconds,
+                  "error": str(response.get("error", ""))[:300]}
+        record.update(log_extra or {})
+        mcp_extras.append_action(ACTION_LOG, record)
+        return response
 
     async def _execute_watched(self, command: str, params: Dict[str, Any], timeout: float,
                                watcher: Callable[[asyncio.Event], Awaitable[None]]) -> Dict[str, Any]:
@@ -1677,9 +1723,34 @@ def _sandbox() -> sandbox.Sandbox:
                            on_launch=_guard_foreground)
 
 
+def _spec_from_text(spec_file: str, spec_text: str, prefix: str):
+    """(spec path, temporary file to delete or None, error). spec_text is
+    written to a temporary file so the caller need not copy a spec onto
+    this machine first."""
+    if bool(spec_file) == bool(spec_text):
+        return spec_file, None, "give exactly one of spec_file and spec_text"
+    if spec_file:
+        return spec_file, None, ""
+    fd, path = tempfile.mkstemp(prefix=prefix, suffix=".txt", dir=EXCHANGE_DIR)
+    os.close(fd)
+    write_altium_text(path, spec_text if spec_text.endswith("\n") else spec_text + "\n")
+    return path, path, ""
+
+
+def _spec_read_only(spec_file: str) -> str:
+    """An error when a library the spec opens is read-only on disk."""
+    try:
+        targets = mcp_extras.spec_targets(read_altium_text(spec_file))
+    except OSError:
+        return ""  # missing or unreadable: the script reports it
+    read_only = mcp_extras.read_only_files([long_path(t) for t in targets])
+    return mcp_extras.read_only_message(read_only) if read_only else ""
+
+
 @_tool()
 async def run_altium_script(ctx: Context, script: str, timeout_seconds: int = 120,
-                            skip_lint: bool = False, snapshot: Optional[List[str]] = None) -> str:
+                            skip_lint: bool = False, snapshot: Optional[List[str]] = None,
+                            background: bool = False, result_file: str = "") -> str:
     """
     Run a DelphiScript snippet inside an isolated Altium sandbox and report
     what happened, step by step.
@@ -1796,12 +1867,59 @@ async def run_altium_script(ctx: Context, script: str, timeout_seconds: int = 12
         snapshot (list): Documents to copy before the run, for
             rollback_altium_script. Default: those named in the script's
             strings. [] takes none.
+        background (bool): Return a job_id at once and run on in the
+            server; read progress (the SandboxLog steps) and the result
+            with get_job. Use it for anything that may run past about 60 s
+            (opening big libraries, bulk edits): a relay between the client
+            and this server can give up long before timeout_seconds, and
+            then every tool reports Altium as busy with no way to see why.
+            While a job runs, other Altium tools refuse at once with the
+            job's id instead of queueing.
+        result_file (str): Also write ResultText to this file (a full
+            path, e.g. in a folder the client can read). ResultText over
+            40,000 characters is always written to a file under
+            ~/.altium-mcp/results and returned shortened, with the path.
 
     Returns:
         str: JSON with success, the step log and the script's ResultText; on
              failure Altium's error message and its location in the script,
              the last step reached, and whether the executor was recovered.
     """
+    if background and not mcp_extras.IN_JOB.get():
+        return json.dumps(JOBS.start(
+            "run_altium_script",
+            lambda: run_altium_script(ctx, script, timeout_seconds, skip_lint, snapshot, False, result_file),
+            progress=lambda: mcp_extras.tail_lines(_SANDBOX_RUN["log"]) if _SANDBOX_RUN["log"] else []),
+            indent=2)
+    job = JOBS.active()
+    if job and not mcp_extras.IN_JOB.get():
+        return json.dumps({"success": False, "error": mcp_extras.busy_error(job), "executor_wedged": False})
+    started = time.time()
+    out = await _run_altium_script_impl(script, timeout_seconds, skip_lint, snapshot)
+    try:
+        data = json.loads(out)
+    except ValueError:
+        return out
+    text = data.get("result")
+    if isinstance(text, str) and (result_file or len(text) > mcp_extras.SPILL_CHARS):
+        name = (data.get("snapshot") or {}).get("run_id") or time.strftime("%Y%m%d-%H%M%S")
+        data["result"], written = mcp_extras.spill(text, RESULTS_DIR, f"result-{name}", result_file)
+        if written:
+            data["result_file"] = written
+            data["result_chars"] = len(text)
+    docs = (data.get("snapshot") or {}).get("files", [])
+    if docs or snapshot:
+        mcp_extras.append_action(ACTION_LOG, {
+            "command": "run_altium_script", "documents": docs, "changes": True,
+            "run_id": (data.get("snapshot") or {}).get("run_id", ""),
+            "success": bool(data.get("success")), "seconds": round(time.time() - started, 1),
+            "error": str(data.get("error", ""))[:300]})
+    return json.dumps(data, indent=2)
+
+
+async def _run_altium_script_impl(script: str, timeout_seconds: int, skip_lint: bool,
+                                  snapshot: Optional[List[str]]) -> str:
+    """run_altium_script without the job, result-file and log handling."""
     logger.info(f"run_altium_script: {len(script.splitlines())} lines")
 
     if not SANDBOX_PAS.exists():
@@ -1868,6 +1986,11 @@ async def run_altium_script(ctx: Context, script: str, timeout_seconds: int = 12
     if missing:
         return json.dumps({"success": False, "error": "not run: snapshot paths not found",
                            "missing": missing, "executor_wedged": False}, indent=2)
+    read_only = mcp_extras.read_only_files(snap_paths)
+    if read_only:
+        # Altium's save of a read-only file fails with a bare "Error" box
+        report["read_only_files"] = read_only
+        report["read_only_note"] = mcp_extras.read_only_message(read_only)
     snap_dir = None
     try:
         files = sb.new_run_files()
@@ -1882,6 +2005,7 @@ async def run_altium_script(ctx: Context, script: str, timeout_seconds: int = 12
     except Exception as e:
         return json.dumps({"success": False, "error": f"could not write the run file: {e}"})
     sb.launch(files)
+    _SANDBOX_RUN["log"] = files.log
     report["run_file"] = str(files.script)
 
     start = time.time()
@@ -2335,7 +2459,8 @@ async def get_footprint_primitives(ctx: Context, library_path: str = "", footpri
     return json.dumps(result, indent=2)
 
 @_tool()
-async def create_footprints_batch(ctx: Context, spec_file: str) -> str:
+async def create_footprints_batch(ctx: Context, spec_file: str = "", spec_text: str = "",
+                                  background: bool = False) -> str:
     """
     Create many PCB footprints in a single Altium script run.
 
@@ -2348,6 +2473,10 @@ async def create_footprints_batch(ctx: Context, spec_file: str) -> str:
     field conventions.
 
     Args:
+        spec_text (str): The spec itself, instead of spec_file (same
+            format); written to a temporary file for the run.
+        background (bool): Return a job_id at once and run on; read the
+            result with get_job (for batches that may take over a minute).
         spec_file (str): Path to a plain-text spec file, one record per line
             (coords in mils, layers as names, shapes/hole types as raw
             Altium enum ints, booleans as 1/0):
@@ -2383,12 +2512,28 @@ async def create_footprints_batch(ctx: Context, spec_file: str) -> str:
              primitive_errors, failed names and problems (e.g. a missing
              model file, mask mode 0, a record EDITFOOTPRINT ignores)
     """
+    if background and not mcp_extras.IN_JOB.get():
+        return json.dumps(JOBS.start("create_footprints_batch",
+                                     lambda: create_footprints_batch(ctx, spec_file, spec_text, False),
+                                     progress=lambda: mcp_extras.tail_lines(PROGRESS_FILE, 3)), indent=2)
+    spec_file, inline, error = _spec_from_text(spec_file, spec_text, "footprints_inline_")
+    if error:
+        return json.dumps({"success": False, "error": error})
     logger.info(f"Creating footprints batch from {spec_file}")
-
-    response = await altium_bridge.execute_command(
-        "create_footprints_batch",
-        {"spec_file": spec_file}
-    )
+    problem = _spec_read_only(spec_file)
+    if problem:
+        return json.dumps({"success": False, "error": problem})
+    try:
+        response = await altium_bridge.execute_command(
+            "create_footprints_batch",
+            {"spec_file": spec_file}
+        )
+    finally:
+        if inline:
+            try:
+                os.remove(inline)
+            except OSError:
+                pass
 
     if not response.get("success", False):
         error_msg = response.get("error", "Unknown error")
@@ -2611,7 +2756,9 @@ async def edit_schematic(ctx: Context, sheet_path: str, operations: list, unit: 
                         part_number (its key), [table], in place of library
                         and symbol: the row gives the symbol, footprints,
                         description and parameters, and the part is linked
-                        to the DbLib as when Altium places it (Excel tables)
+                        to the DbLib as when Altium places it (Excel
+                        tables, or SQL Server / Access through the DbLib's
+                        connection string; find keys with query_dblib)
       set_parameter     designator, name, value, [part], [visible]
                         (creates the parameter when missing)
       move_text         designator, name ("Designator", "Comment" or a
@@ -2722,11 +2869,16 @@ async def edit_schematic(ctx: Context, sheet_path: str, operations: list, unit: 
     lines, error = sch_edit.encode_operations(operations, unit)
     if error:
         return json.dumps({"success": False, "error": error})
+    read_only = mcp_extras.read_only_files([sheet_path]) if save else []
+    if read_only:
+        return json.dumps({"success": False, "error": mcp_extras.read_only_message(read_only),
+                           "note": "Nothing was changed. Run the edit with save=false to leave the "
+                                   "change unsaved in Altium instead."})
     logger.info(f"Editing {sheet_path}: {len(lines)} operations")
     # Part names and parameter values may hold text that is not plain ASCII
     write_altium_text(EXCHANGE_DIR / "sch_edit_spec.txt", "\n".join(lines) + "\n")
     response = await altium_bridge.execute_command("edit_schematic", {
-        "sheet_path": sheet_path, "save": bool(save)})
+        "sheet_path": sheet_path, "save": bool(save)}, log_extra={"operations": len(lines)})
     if not response.get("success", False):
         return json.dumps({"success": False,
                            "error": f"Failed to edit the sheet: {response.get('error', 'unknown error')}"})
@@ -2908,7 +3060,8 @@ async def check_hierarchy(ctx: Context, project: str, min_severity: str = "warni
     return json.dumps({"success": True, **result}, indent=1, ensure_ascii=False)
 
 @_tool()
-async def create_symbols_batch(ctx: Context, spec_file: str) -> str:
+async def create_symbols_batch(ctx: Context, spec_file: str = "", spec_text: str = "",
+                               background: bool = False) -> str:
     """
     Create many schematic symbols, or edit existing ones, in a single
     Altium script run.
@@ -2921,6 +3074,10 @@ async def create_symbols_batch(ctx: Context, spec_file: str) -> str:
     production library.
 
     Args:
+        spec_text (str): The spec itself, instead of spec_file (same
+            format); written to a temporary file for the run.
+        background (bool): Return a job_id at once and run on; read the
+            result with get_job (for batches that may take over a minute).
         spec_file (str): Path to a plain-text spec file, one record per line:
             LIBRARY|<path to .SchLib>   (optional first line: opens/focuses;
                                          an already-open library is only
@@ -2988,7 +3145,28 @@ async def create_symbols_batch(ctx: Context, spec_file: str) -> str:
              and problems (e.g. a pin number not in the symbol, an unknown
              IEEE symbol or justification)
     """
+    if background and not mcp_extras.IN_JOB.get():
+        return json.dumps(JOBS.start("create_symbols_batch",
+                                     lambda: create_symbols_batch(ctx, spec_file, spec_text, False),
+                                     progress=lambda: mcp_extras.tail_lines(PROGRESS_FILE, 3)), indent=2)
+    spec_file, inline, error = _spec_from_text(spec_file, spec_text, "symbols_inline_")
+    if error:
+        return json.dumps({"success": False, "error": error})
+    try:
+        return await _create_symbols_batch(spec_file)
+    finally:
+        if inline:
+            try:
+                os.remove(inline)
+            except OSError:
+                pass
+
+
+async def _create_symbols_batch(spec_file: str) -> str:
     logger.info(f"Creating symbols batch from {spec_file}")
+    problem = _spec_read_only(spec_file)
+    if problem:
+        return json.dumps({"success": False, "error": problem})
 
     # The script opens or focuses the LIBRARY| path as written, so a short
     # (8.3) or forward-slash path would open a second copy of a library that
@@ -8078,7 +8256,8 @@ async def get_project_components(ctx: Context, include_parameters: bool = False,
 
 
 @_tool(read_only=True)
-async def get_erc_violations(ctx: Context, compile: bool = True, project_path: str = "") -> str:
+async def get_erc_violations(ctx: Context, compile: bool = True, project_path: str = "",
+                             background: bool = False) -> str:
     """
     Compile a project and list its ERC/compiler violations.
 
@@ -8099,11 +8278,19 @@ async def get_erc_violations(ctx: Context, compile: bool = True, project_path: s
             the violations of the last compilation.
         project_path (str): Full path of the .PrjPcb to compile.
 
+        background (bool): Compile and read as a background job: returns a
+            job_id at once; read the result with get_job. Use it on big
+            projects or with large libraries open.
+
     Returns:
         str: JSON with project_path, unsaved_in_altium, missing_on_disk,
              total, fatal, errors, warnings and violations
              [{level, type, detail}]
     """
+    if background and not mcp_extras.IN_JOB.get():
+        return json.dumps(JOBS.start("get_erc_violations", lambda: get_erc_violations(
+            ctx, compile, project_path, False),
+            progress=lambda: mcp_extras.tail_lines(PROGRESS_FILE, 3)), indent=2)
     project_path, error = _project_path(project_path)
     if error:
         return json.dumps({"success": False, "error": error})
@@ -8140,6 +8327,8 @@ async def get_installed_libraries(ctx: Context) -> str:
     import library_check
 
     data, error = await _bridge_json("get_installed_libraries", {})
+    if data is not None:
+        mcp_extras.save_installed(INSTALLED_CACHE, data)
     if data is None:
         return json.dumps({"success": False, "error": f"Failed to list installed libraries: {error}"})
     return json.dumps(library_check.annotate_installed(data), indent=2, ensure_ascii=False)
@@ -8190,7 +8379,7 @@ async def uninstall_library(ctx: Context, path: str) -> str:
 
 @_tool(read_only=True)
 async def check_library_links(ctx: Context, project_path: str = "", include_components: bool = False,
-                              limit: int = 200) -> str:
+                              limit: int = 200, background: bool = False) -> str:
     """
     Check where a project's parts come from: compile the project in memory
     (nothing is saved) and, for every component (physical designators, so
@@ -8202,7 +8391,15 @@ async def check_library_links(ctx: Context, project_path: str = "", include_comp
     Use it after moving parts between libraries, installing or uninstalling
     libraries, or before an Update PCB, to see what would break.
 
-    Issues: footprint_not_found, no_footprint, footprint_path_pinned (the
+    SLOW with large libraries installed or open (JLCPCB SchLibs of thousands
+    of symbols): it has kept Altium busy for over ten minutes, so long that
+    the client gave up and every tool saw a hung Altium. Prefer
+    check_project_footprints (saved files, no Altium, under a second), and
+    run this one with background=True.
+
+    Issues: footprint_not_found, footprint_stale_index (the footprint is in
+    the saved file of an installed PcbLib but Altium's index does not have
+    it: restart Altium), no_footprint, footprint_path_pinned (the
     link names a library path instead of resolving by name),
     symbol_library_not_installed, not_on_pcb, not_in_schematic,
     footprint_differs, pcb_library_not_installed.
@@ -8213,6 +8410,8 @@ async def check_library_links(ctx: Context, project_path: str = "", include_comp
             project, so give the path when unsure).
         include_components (bool): Also return every component's links.
         limit (int): Most issues to list (all are counted).
+        background (bool): Return a job_id at once; read the result with
+            get_job.
 
     Returns:
         str: JSON with components, pcb_components, libraries (usage counts:
@@ -8222,6 +8421,10 @@ async def check_library_links(ctx: Context, project_path: str = "", include_comp
     """
     import library_check
 
+    if background and not mcp_extras.IN_JOB.get():
+        return json.dumps(JOBS.start("check_library_links", lambda: check_library_links(
+            ctx, project_path, include_components, limit, False),
+            progress=lambda: mcp_extras.tail_lines(PROGRESS_FILE, 3)), indent=2)
     project_path, error = _project_path(project_path)
     if error:
         return json.dumps({"success": False, "error": error})
@@ -8231,9 +8434,83 @@ async def check_library_links(ctx: Context, project_path: str = "", include_comp
     installed, error = await _bridge_json("get_installed_libraries", {})
     if installed is None:
         return json.dumps({"success": False, "error": f"Failed to list installed libraries: {error}"})
+    mcp_extras.save_installed(INSTALLED_CACHE, installed)
     paths = [lib.get("path", "") for lib in installed.get("libraries", [])]
-    return json.dumps(library_check.summarize(links, paths, include_components, limit), indent=2,
-                      ensure_ascii=False)
+    summary = library_check.summarize(links, paths, include_components, limit)
+    if summary.get("problems", {}).get("footprint_not_found"):
+        pcblibs = [p for p in paths if p.lower().endswith(".pcblib") and os.path.isfile(p)]
+        summary = await asyncio.to_thread(mcp_extras.mark_stale_index, summary, pcblibs,
+                                          library_file.read_pcblib)
+    return json.dumps(summary, indent=2, ensure_ascii=False)
+
+
+@_tool(read_only=True)
+async def query_dblib(ctx: Context, dblib: str = "", search: str = "", table: Any = None,
+                      filters: Optional[Dict[str, str]] = None, columns: Optional[List[str]] = None,
+                      limit: int = 50, list_tables: bool = False) -> str:
+    """
+    Search the parts of a database library (.DbLib): the rows of its
+    tables, read only. Works for Excel tables (read from the file) and for
+    any database the DbLib reaches through its ADO connection string, such
+    as SQL Server (a hosted library like the Celestial Altium Library) or
+    Access. Altium need not be running. The connection string and its
+    password are never returned.
+
+    A row found here is placed with edit_schematic's place_component
+    (dblib = the same path, part_number = the row's key, table = its table).
+
+    Args:
+        dblib (str): Full path of the .DbLib. Empty: the one installed in
+            Altium, when exactly one is.
+        search (str): Words that must all appear (any case, as part of the
+            text) in the key, Description, Comment, Value, Manufacturer,
+            Manufacturer Part Number or Library Ref of a row, e.g.
+            "TPS7B42 tracking".
+        table (str or list): Table name(s) to search: exact, or a part of
+            the name ("Linear" matches "Voltage Regulators - Linear").
+            Default: every enabled table.
+        filters (dict): {column: pattern}, all required. * and ? are
+            wildcards; with no wildcard the value must match exactly (any
+            case). Tables without the column are skipped. E.g.
+            {"Manufacturer": "Texas*", "Package / Case": "*SOT-23*"}.
+        columns (list): More columns to return besides table, key,
+            Description, Manufacturer, Value, Comment, Library Ref and
+            Footprint Ref; ["*"] returns every column of each row found.
+        limit (int): Most rows to return (default 50, at most 500).
+            "truncated" says when more matched.
+        list_tables (bool): List the enabled tables with their key column
+            and column count instead of searching; with table, also the
+            column names of those tables.
+
+    Returns:
+        str: JSON with backend (excel or ado), provider, count, truncated,
+             tables_searched, tables_skipped and rows [{table, key, ...}]
+    """
+    import dblib as dblib_module
+    import dblib_query
+
+    path = long_path(dblib) if dblib else ""
+    if not path:
+        data, error = await _bridge_json("get_installed_libraries", {})
+        if data is None:
+            return json.dumps({"success": False, "error": f"dblib not given and the installed libraries could not "
+                                                          f"be listed: {error}"})
+        found = [l.get("path", "") for l in data.get("libraries", []) if str(l.get("path", "")).lower().endswith(".dblib")]
+        if len(found) != 1:
+            return json.dumps({"success": False, "error": "give dblib: " + (
+                f"{len(found)} database libraries are installed: {', '.join(found)}" if found
+                else "no database library is installed")})
+        path = long_path(found[0])
+    if not path.lower().endswith(".dblib"):
+        return json.dumps({"success": False, "error": f"not a .DbLib: {dblib}"})
+    try:
+        if list_tables:
+            result = await asyncio.to_thread(dblib_query.list_tables, path, table)
+        else:
+            result = await asyncio.to_thread(dblib_query.search, path, search, table, filters, columns, limit)
+    except (dblib_module.DbLibError, OSError, ValueError, KeyError) as e:
+        return json.dumps({"success": False, "error": dblib_query.mask(str(e))})
+    return json.dumps(result, indent=2, ensure_ascii=False)
 
 
 @_tool(read_only=True)
@@ -8543,8 +8820,258 @@ async def create_pcb_footprint(ctx: Context, footprint_name: str, description: s
     return json.dumps(result, indent=2)
 
 @_tool(read_only=True)
+async def check_project_footprints(ctx: Context, project_path: str, pcblibs: Optional[List[str]] = None,
+                                   include_components: bool = False, limit: int = 200) -> str:
+    """
+    Check a project's footprints from the saved files, without Altium: every
+    component of every schematic sheet in the .PrjPcb, its current
+    footprint resolved by name in the PcbLib files (in order: the first
+    library holding the name wins, as with Altium's installed list), and its
+    pins compared with that footprint's pads. Under a second for a whole
+    project; nothing in Altium is touched, so it works while Altium is busy
+    or hung.
+
+    It reads the files as saved: unsaved changes in Altium are not seen.
+    IntLib and DbLib libraries cannot be read this way: use
+    check_library_links (slow) for parts that come from them.
+
+    Issues: no_footprint, footprint_not_found, pin_without_pad,
+    pad_without_pin (pads named '' or '0' count as mechanical; an NC pin
+    pad is legitimate and shows here too), sheet_missing,
+    sheet_unreadable.
+
+    Args:
+        project_path (str): Full path of the .PrjPcb.
+        pcblibs (list): PcbLib files to resolve against, in order. Default:
+            the .PcbLib files among the installed libraries as Altium last
+            listed them (cached by get_installed_libraries and
+            check_library_links).
+        include_components (bool): Also list every component's footprint
+            and the library it resolved to.
+        limit (int): Most issues to list (all are counted).
+
+    Returns:
+        str: JSON with sheets, components, libraries_read,
+             footprints_found_in, problems, issues [{sheet, designator,
+             issue, detail}]
+    """
+    from schdoc_reader import read_schdoc
+
+    project_path = long_path(project_path)
+    if not project_path.lower().endswith(".prjpcb") or not os.path.isfile(project_path):
+        return json.dumps({"success": False, "error": f"not a .PrjPcb file: {project_path}"})
+    source = "given"
+    if not pcblibs:
+        cached = mcp_extras.load_installed(INSTALLED_CACHE)
+        if not cached:
+            return json.dumps({"success": False, "error": "no PcbLib list: pass pcblibs, or run "
+                                                          "get_installed_libraries once while Altium answers"})
+        pcblibs = [lib.get("path", "") for lib in cached.get("libraries", [])
+                   if lib.get("path", "").lower().endswith(".pcblib")]
+        source = f"installed libraries cached {cached.get('saved', '?')}"
+    paths = [long_path(p) for p in pcblibs]
+    try:
+        result = await asyncio.to_thread(library_file.check_project_footprints, project_path, paths,
+                                         read_schdoc, include_components, limit)
+    except Exception as e:
+        return json.dumps({"success": False, "error": f"{type(e).__name__}: {e}"})
+    return json.dumps({"success": True, "pcblibs_from": source, **result}, indent=2, ensure_ascii=False)
+
+
+@_tool(read_only=True)
+async def get_job(ctx: Context, job_id: str = "", wait_seconds: float = 0) -> str:
+    """
+    Status of a background job started with background=True
+    (run_altium_script, create_symbols_batch, create_footprints_batch):
+    running / done / failed, elapsed time, the latest progress lines while it
+    runs (the script's SandboxLog steps), and its result once finished.
+
+    Args:
+        job_id (str): The id the call returned. Empty: list the jobs.
+        wait_seconds (float): Wait up to this long for the job to finish
+            before answering (at most 55, to stay inside client timeouts).
+
+    Returns:
+        str: JSON with job_id, label, status, elapsed_s, progress or result
+    """
+    if not job_id:
+        return json.dumps({"jobs": JOBS.list()}, indent=2)
+    out = await JOBS.wait(job_id, max(0.0, min(float(wait_seconds or 0), 55.0)))
+    if out is None:
+        return json.dumps({"success": False, "error": f"no job {job_id} (jobs are kept until the "
+                                                      f"server restarts, the last 20 finished ones)"})
+    return json.dumps(out, indent=2, ensure_ascii=False, default=str)
+
+
+@_tool(read_only=True)
+async def set_goal(ctx: Context, goal: str, note: str = "") -> str:
+    """
+    Name what the next calls are for, so the timing log can total them per
+    goal: e.g. "copy CAN room formats", "push ECO", "route ENERGY channel".
+    Starting a goal ends the previous one; an empty goal just ends it. Use
+    the same name each time the same kind of work recurs, so get_timing_report
+    can count how often it happens.
+
+    Args:
+        goal (str): Short name of the task (empty ends the current goal).
+        note (str): Optional detail (board, channel, ...).
+
+    Returns:
+        str: JSON with the goal, its id and the goal it ended.
+    """
+    return json.dumps(call_timing.set_goal(goal, note), indent=2, ensure_ascii=False)
+
+
+@_tool(read_only=True)
+async def end_goal(ctx: Context, outcome: str = "") -> str:
+    """
+    End the current goal (see set_goal) and record its wall time.
+
+    Args:
+        outcome (str): Optional: "done", "abandoned", what was left over...
+
+    Returns:
+        str: JSON with the goal's name, id and wall seconds, or null.
+    """
+    return json.dumps(call_timing.end_goal(outcome), indent=2, ensure_ascii=False)
+
+
+@_tool(read_only=True)
+async def log_external_work(ctx: Context, kind: str, seconds: float, actions: int = 0,
+                            note: str = "", painful: bool = False) -> str:
+    """
+    Record work for the current goal that did not go through this server:
+    computer use (clicks in Altium's UI), manual steps, waiting on the user.
+    Log it whenever a step needed the UI or an MCP tool was painful, so the
+    timing report shows what to automate next.
+
+    Args:
+        kind (str): "computer_use", "manual", "script_workaround", ...
+        seconds (float): How long it took (estimate if not measured).
+        actions (int): Number of UI actions (clicks, keys, screenshots).
+        note (str): What was done and why a tool did not cover it.
+        painful (bool): Flag it for the friction review.
+
+    Returns:
+        str: JSON of the record written.
+    """
+    return json.dumps(call_timing.log_external(kind, seconds, actions, note, painful),
+                      indent=2, ensure_ascii=False)
+
+
+@_tool(read_only=True)
+async def get_timing_report(ctx: Context, since: str = "", goal: str = "", top_tools: int = 8) -> str:
+    """
+    Totals per goal from the call timing log (~/.altium-mcp/call_timing.jsonl):
+    runs, calls, failures, dialogs dismissed, seconds in tools, seconds and
+    actions of external work (computer use), wall time and the slowest
+    tools. Sorted by total time, so the top entries are the processes most
+    worth optimising (weigh by "runs": how often the goal recurs).
+
+    Args:
+        since (str): Only records at or after this ISO time, e.g. "2026-12-01".
+        goal (str): Only goals whose name contains this text.
+        top_tools (int): Slowest tools listed per goal (default 8).
+
+    Returns:
+        str: JSON with log_file and goals.
+    """
+    return json.dumps(call_timing.report(since, goal, max(1, int(top_tools))), indent=2,
+                      ensure_ascii=False)
+
+
+@_tool(read_only=True)
+async def get_action_log(ctx: Context, limit: int = 50, document: str = "", command: str = "",
+                         include_reads: bool = False) -> str:
+    """
+    The commands this server sent that may have changed a design (edits,
+    placements, batches, scripts that named documents), newest last: time,
+    command, documents, operation count, success, seconds, error, and the
+    run_id for rollback_altium_script where there is one. Kept in
+    ~/.altium-mcp/action_log.jsonl, shared by every session on this machine.
+
+    Args:
+        limit (int): Most entries to return (default 50).
+        document (str): Only entries naming a document whose path contains
+            this text (any case), e.g. "Power.SchDoc".
+        command (str): Only entries of this command, e.g. "edit_schematic".
+        include_reads (bool): Also list commands that only read (compiles,
+            checks, queries): the way to see what Altium was doing when it
+            hung. Each entry has "changes" true or false.
+
+    Returns:
+        str: JSON with log_file and actions
+    """
+    actions = mcp_extras.read_actions(ACTION_LOG, max(1, int(limit)), document, command,
+                                      changes_only=not include_reads)
+    return json.dumps({"log_file": str(ACTION_LOG), "count": len(actions), "actions": actions},
+                      indent=2, ensure_ascii=False)
+
+
+@_tool(read_only=True)
+async def check_library(ctx: Context, schlib: str, pcblib: str = "", names: Optional[List[str]] = None,
+                        required_parameters: Optional[List[str]] = None,
+                        nc_pads: Optional[Dict[str, List[str]]] = None, limit: int = 500) -> str:
+    """
+    Cross-check a symbol library against a footprint library from the saved
+    files, without Altium (a library of thousands of parts takes well under
+    a second; nothing is opened in Altium). For every symbol and each of its
+    PCBLIB footprint models (current and alternates): pins without a pad of
+    the same name, pads without a pin (pads named '' or '0' count as
+    mechanical), footprints missing from the PcbLib, no model or none
+    current, one designator on two pins of a part, missing parameters, a
+    designator without '?'. Footprints: duplicate pad names (info; normal
+    for thermal pads), and a warning when a footprint holds a primitive the
+    reader does not know (its pad list may be short).
+
+    It reads the files as saved: save the libraries in Altium first.
+    check_library_links checks a project's links instead.
+
+    Args:
+        schlib (str): Full path of the .SchLib.
+        pcblib (str): Full path of the .PcbLib. Default: the .PcbLib with
+            the same name beside the SchLib.
+        names (list): Only check these symbols (default: all).
+        required_parameters (list): Parameter names every symbol must have
+            with a value; "A|B" accepts either. Default ["Category"].
+        nc_pads (dict): {symbol name: [pad names]} pads allowed without a
+            pin (an NC pad, a tab on its own net by design).
+        limit (int): Most issues to list (all are counted).
+
+    Returns:
+        str: JSON with symbols, symbols_checked, footprints, problems
+             (count per issue), issues [{object, issue, detail}] and info
+    """
+    schlib = long_path(schlib)
+    if not pcblib:
+        pcblib = str(Path(schlib).with_suffix(".PcbLib"))
+    pcblib = long_path(pcblib)
+    for path, ext in ((schlib, ".schlib"), (pcblib, ".pcblib")):
+        if not path.lower().endswith(ext) or not os.path.isfile(path):
+            return json.dumps({"success": False, "error": f"not a {ext} file: {path}"})
+    try:
+        symbols = await asyncio.to_thread(library_file.read_schlib, schlib)
+        footprints = await asyncio.to_thread(library_file.read_pcblib, pcblib)
+    except Exception as e:
+        return json.dumps({"success": False, "error": f"could not read the library: {type(e).__name__}: {e}"})
+    result = library_file.check_library(
+        symbols, footprints,
+        required_parameters=tuple(required_parameters) if required_parameters is not None
+        else library_file.REQUIRED_PARAMETERS,
+        names=names, nc_pins=nc_pads, limit=limit)
+    return json.dumps({"success": True, "schlib": schlib, "pcblib": pcblib, **result}, indent=2,
+                      ensure_ascii=False)
+
+
+@_tool(read_only=True)
 async def get_server_status(ctx: Context) -> str:
-    """Get the current status of the Altium MCP server"""
+    """
+    Status of the server and of Altium: paths, whether Altium is running
+    or hung, the command this server is running in it (and for how long),
+    background jobs, the bridge's progress line, open Altium dialogs and the
+    last five actions that changed a design. Use it before deciding whether
+    to wait for Altium or to ask the user to end it.
+    """
     altium_bridge.config.discover_altium()
     status = {
         "server": "Running",
@@ -8553,8 +9080,38 @@ async def get_server_status(ctx: Context) -> str:
         "altium_found": os.path.exists(altium_bridge.config.altium_exe_path),
         "script_found": os.path.exists(altium_bridge.config.script_path),
     }
-    
-    return json.dumps(status, indent=2)
+    # What Altium is doing, so a caller can tell waiting from a hang
+    status["altium_running"] = altium_bridge._altium_running()
+    try:
+        status["altium_hung"] = await asyncio.to_thread(sandbox.altium_hung)
+    except Exception as e:
+        status["altium_hung"] = f"unknown: {e}"
+    current = altium_bridge.current_command
+    if current:
+        status["command_running"] = {**current, "since": None,
+                                     "elapsed_s": round(time.time() - current["since"], 1)}
+    last = mcp_extras.read_last_command(LAST_COMMAND_FILE)
+    if last:
+        status["last_bridge_command"] = last
+        if status.get("altium_hung") is True and last.get("state") != "finished":
+            status["hung_on"] = (f"{last.get('command')} (started {last.get('started')}, "
+                                 f"{last.get('state')})")
+        elif status.get("altium_hung") is True:
+            status["hung_on"] = (f"not a bridge command of this MCP: the last one, {last.get('command')}, "
+                                 f"ended {last.get('ended')}. A run_altium_script, the user's own "
+                                 f"work or an Altium task may hold Altium.")
+    status["background_jobs"] = JOBS.list()
+    try:
+        age = time.time() - PROGRESS_FILE.stat().st_mtime
+        status["bridge_progress"] = {"text": mcp_extras.tail_lines(PROGRESS_FILE, 3), "age_s": round(age, 1)}
+    except OSError:
+        pass
+    try:
+        status["dialogs"] = [d.title for d in sandbox.altium_dialogs()] if status["altium_running"] else []
+    except Exception as e:
+        status["dialogs"] = f"unknown: {e}"
+    status["last_actions"] = mcp_extras.read_actions(ACTION_LOG, limit=5, changes_only=False)
+    return json.dumps(status, indent=2, default=str)
 
 if __name__ == "__main__":
     logger.info("Starting Altium MCP Server...")

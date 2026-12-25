@@ -11,7 +11,9 @@
     "entry_point": "start_server.py",
     "mcp_config": {
       "command": "python",
-      "args": ["${__dirname}/start_server.py"]
+      "args": [
+        "${__dirname}/start_server.py"
+      ]
     }
   },
   "tools": [
@@ -70,6 +72,10 @@
     {
       "name": "check_library_links",
       "description": "Resolve every part's footprint against the installed libraries, count the libraries the design uses, and compare the board's footprints and footprint libraries with the schematic's"
+    },
+    {
+      "name": "query_dblib",
+      "description": "Search the parts of a database library (.DbLib), Excel or SQL Server/Access through its connection string: rows by text, table and column filters, or list its tables and columns"
     },
     {
       "name": "preview_eco",
@@ -386,6 +392,38 @@
     {
       "name": "get_server_status",
       "description": "Get the current status of the Altium MCP server"
+    },
+    {
+      "name": "check_library",
+      "description": "Cross-check a SchLib against a PcbLib from the saved files, without Altium: pins without pads, pads without pins, missing footprints, missing parameters"
+    },
+    {
+      "name": "get_job",
+      "description": "Status, progress and result of a background job (run_altium_script, create_symbols_batch, create_footprints_batch with background=True)"
+    },
+    {
+      "name": "get_action_log",
+      "description": "The commands that may have changed a design, newest last: time, command, documents, success, run_id"
+    },
+    {
+      "name": "set_goal",
+      "description": "Name the task the next calls serve, so the call timing log totals them per goal"
+    },
+    {
+      "name": "end_goal",
+      "description": "End the current goal and record its wall time"
+    },
+    {
+      "name": "log_external_work",
+      "description": "Record computer use or manual work for the current goal (seconds, actions, note) in the timing log"
+    },
+    {
+      "name": "get_timing_report",
+      "description": "Per-goal totals from the call timing log: calls, failures, tool and external seconds, slowest tools"
+    },
+    {
+      "name": "check_project_footprints",
+      "description": "Resolve every schematic component's footprint and compare pins with pads from the saved project and PcbLib files, without Altium (works while Altium is busy)"
     }
   ],
   "compatibility": {
