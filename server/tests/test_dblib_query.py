@@ -262,7 +262,8 @@ class QueryTest(unittest.TestCase):
         self.assertEqual((op["symbol"], op["db_table"]), ("TPS7B4253", "Voltage Regulators - Linear"))
         self.assertTrue(op["library"].endswith(os.path.join("SYMBOLS", "TPS7B4253.SchLib")))
         self.assertEqual(op["db_footprints"], ["HSOIC8"])
-        self.assertEqual(op["comment"], "TPS7B4253QDDARQ1")
+        # No Comment column: the symbol keeps its own comment (ApplyDbLink fills in a blank one)
+        self.assertEqual(op["comment"], "")
         with self._patch(FakeAdo(_db())):
             with self.assertRaisesRegex(dblib.DbLibError, "not a key"):
                 dblib.place_operation({"dblib": self._sql_lib(), "part_number": "NOPE"})

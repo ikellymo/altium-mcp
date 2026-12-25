@@ -234,3 +234,15 @@ Format: date | task | what was painful | what a tool/skill should do
 - get_screenshot captures 3D fine. `RunProcess('PCB:SwitchTo3D')`, `PCB:Zoom` Action=Board/Out and
   `Client.SendMessage('PCB:FlipBoard', '', 255, Client.CurrentView)` (RunProcess form did nothing) worked.
   Zoom Board in 3D did not centre the board; Zoom Out once did. Wanted: `get_screenshot(view='3d_top'|'3d_bottom')`.
+
+## 2026-12-25: merged upstream 0.8.1 (package 0.8.1-ikm.5)
+- Fixed or improved upstream since 0.7.0: `render_pcb` / `objects_in_area` pour shapes no longer take minutes
+  (may cover the polygon hang of 12-07; not tested on the NXP board yet); suppressed ERC violations left out;
+  `replace_component` in edit_schematic; rollback snapshots for saved schematic edits.
+- **New limit:** run_altium_script now refuses scripts that read or write files or call other programs
+  (LoadFromFile, SaveToFile, CopyFile, ...). Our data-file placement pattern and the manual snapshot restore
+  used these. Output: use ResultText / `result_file`. Input: wanted, a safe way to hand a script a large data
+  file. Only the user can lift it, for all scripts, with ALTIUM_MCP_SCRIPT_HOST_ACCESS=1 (issue #126).
+- DbLib lookup: SQL Server goes through our dblib_query (ADO); Access and others through upstream's reader.
+- Not addressed by this merge: via-in-pad in fanout_pads, no save tool, no group transform, no room or
+  board-shape tools, components without primitives.

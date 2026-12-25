@@ -22,6 +22,125 @@ begin
         Result := PCBServer.GetCurrentPCBLibrary;
 end;
 
+// The tool never reads a library footprint's I_ObjectAddress: Altium Designer
+// 26.12 raises an access violation on it that a script cannot catch. So a
+// footprint is recognised by name, and no registration message is sent for
+// a footprint or for a primitive added to one (the object is in the library
+// either way; the view is refreshed at the end).
+
+// Whether two library footprints are the same one. Names are unique in a
+// library, and comparing them needs no object address.
+function SameFootprint(A: IPCB_LibComponent; B: IPCB_LibComponent): Boolean;
+begin
+    Result := False;
+    if (A = nil) or (B = nil) then Exit;
+    Result := (UpperCase(A.Name) = UpperCase(B.Name));
+end;
+
+// A footprint text's justification (which point of the text sits at its
+// x|y, as the Properties panel shows it) as the name the symbol records use
+// (bottom_left ... center ... top_right); '' for a text that has none (its
+// x|y is then the bottom-left corner, Altium's default)
+function PcbTextJustificationName(Text: IPCB_Text): String;
+var
+    V : Integer;
+begin
+    Result := '';
+    if not Text.AdvanceSnapping then Exit;
+    V := Text.TTFInvertedTextJustify;
+    // TAutoPositionJustify runs down each column (top-left 1, center-left
+    // 2, bottom-left 3, top-center 4 ... bottom-right 9); the names run
+    // along each row from the bottom
+    if (V >= 1) and (V <= 9) then
+        Result := JustificationName((2 - ((V - 1) mod 3)) * 3 + ((V - 1) div 3));
+end;
+
+// Give a footprint text a justification by name; False for an unknown name
+function SetPcbTextJustification(Text: IPCB_Text; Name: String): Boolean;
+var
+    J : Integer;
+begin
+    J := JustificationValue(Name);
+    Result := (J >= 0);
+    if not Result then Exit;
+    Text.AdvanceSnapping := True;
+    Text.TTFInvertedTextJustify := (J mod 3) * 3 + (3 - (J div 3));
+end;
+
+// Put the justified point of every justified text of a footprint just
+// created at the text's location (until now its bottom-left corner). Altium
+// works out a text's extent, and with it the justified point (its snap
+// point), only for the footprint shown in the editor, so the footprint is
+// shown first.
+procedure AnchorJustifiedTexts(PcbLib: IPCB_Library; LibComp: IPCB_LibComponent);
+var
+    Iter : IPCB_GroupIterator;
+    Text : IPCB_Text;
+    X, Y : Integer;
+begin
+    if (PcbLib = nil) or (LibComp = nil) then Exit;
+    PcbLib.CurrentComponent := LibComp;
+    Iter := LibComp.GroupIterator_Create;
+    Iter.AddFilter_ObjectSet(MkSet(eTextObject));
+    Text := Iter.FirstPCBObject;
+    while (Text <> nil) do
+    begin
+        if Text.AdvanceSnapping then
+        begin
+            X := Text.XLocation;
+            Y := Text.YLocation;
+            Text.BeginModify;
+            Text.SnapPointX := X;
+            Text.SnapPointY := Y;
+            Text.EndModify;
+            Text.GraphicallyInvalidate;
+        end;
+        Text := Iter.NextPCBObject;
+    end;
+    LibComp.GroupIterator_Destroy(Iter);
+end;
+
+// The layer a footprint record names, eNoLayer for a name that is none.
+// String2Layer knows Altium's fixed names ('Top Overlay', 'Mechanical Layer
+// 1') but neither the name the editor shows for a mechanical layer
+// ('Mechanical 1') nor one the library gave it ('Top Courtyard'), and
+// answers eNoLayer for those without complaint. Named caches the library's
+// own names (filled at the first name that needs them).
+function FootprintLayer(PcbLib: IPCB_Library; LayerName: String; Named: TStringList): Integer;
+var
+    U     : String;
+    N, i  : Integer;
+    Mech  : IPCB_MechanicalLayer;
+begin
+    Result := String2Layer(Trim(LayerName));
+    if (Result <> eNoLayer) then Exit;
+    U := UpperCase(Trim(LayerName));
+    if (U = '') then Exit;
+    if (Copy(U, 1, 11) = 'MECHANICAL ') then
+    begin
+        N := StrToIntDef(Trim(Copy(U, 12, 8)), 0);
+        if (N >= 1) and (N <= MAX_MECH_LAYERS) then
+        begin
+            Result := ILayer.MechanicalLayer(N);
+            Exit;
+        end;
+    end;
+    if (PcbLib = nil) then Exit;
+    if (Named.Count = 0) then
+    begin
+        Named.Add('=');
+        for i := 1 to MAX_MECH_LAYERS do
+        begin
+            Mech := PcbLib.Board.LayerStack_V7.LayerObject_V7[ILayer.MechanicalLayer(i)];
+            if (Mech <> nil) then
+                if (Named.IndexOfName(UpperCase(Mech.Name)) < 0) then
+                    Named.Add(UpperCase(Mech.Name) + '=' + IntToStr(ILayer.MechanicalLayer(i)));
+        end;
+    end;
+    if (Named.IndexOfName(U) >= 0) then
+        Result := StrToIntDef(Named.Values[U], eNoLayer);
+end;
+
 // Create many footprints in a single script run from a spec file (plain
 // text, pipe-delimited; coords in mils, layers as names, shapes/hole types
 // as raw enum ints - symmetric with get_footprint_primitives):
@@ -36,7 +155,7 @@ end;
 //   TRACK|x1|y1|x2|y2|width|layer
 //   ARC|cx|cy|radius|start_angle|end_angle|width|layer
 //   FILL|x1|y1|x2|y2|rotation|layer
-//   TEXT|x|y|size|width|rotation|layer|mirror|ttf|text
+//   TEXT|x|y|size|width|rotation|layer|mirror|ttf|text[|justification]
 function CreateFootprintsBatch(SpecFilePath: String): String;
 var
     PcbLib      : IPCB_Library;
@@ -66,9 +185,14 @@ var
     PrimErrors  : Integer;
     OX, OY      : Integer;
     i, V        : Integer;
+    NeedSnap    : Boolean;
     Matched     : Boolean;
     Shown       : Boolean;
     Problems    : TStringList;
+    LayerNames  : TStringList;
+    LayerId     : Integer;
+    HighLayerId : Integer;
+    LayerField  : Integer;
 
 
 begin
@@ -82,9 +206,11 @@ begin
     FailedArray := TStringList.Create;
     ResultProps := TStringList.Create;
     Problems := TStringList.Create;
+    LayerNames := TStringList.Create;
     LibComp := nil;
     PcbLib := nil;
     CurMode := '';
+    NeedSnap := False;
     Shown := False;
     OX := 0;
     OY := 0;
@@ -107,6 +233,38 @@ begin
             Kind := UpperCase(Trim(GetFieldFromPipeString(Line, 0)));
 
             try
+                // The record's layer. An object given a layer that is none
+                // is dropped by Altium later, without a word (a 3D body
+                // when another footprint is shown), so it is refused here.
+                LayerField := 0;
+                LayerId := eNoLayer;
+                HighLayerId := eNoLayer;
+                if (LibComp <> nil) and ((Kind = 'MODEL3D') or (CurMode <> 'EDITFOOTPRINT')) then
+                begin
+                    if (Kind = 'REGION') then LayerField := 1
+                    else if (Kind = 'MODEL3D') then LayerField := 2
+                    else if (Kind = 'PAD') or (Kind = 'VIA') then LayerField := 5
+                    else if (Kind = 'TRACK') or (Kind = 'FILL') or (Kind = 'TEXT') then LayerField := 6
+                    else if (Kind = 'ARC') then LayerField := 7;
+                end;
+                if (LayerField > 0) then
+                begin
+                    FieldValue := Trim(GetFieldFromPipeString(Line, LayerField));
+                    LayerId := FootprintLayer(PcbLib, FieldValue, LayerNames);
+                    if (LayerId <> eNoLayer) and (Kind = 'VIA') then
+                    begin
+                        FieldValue := Trim(GetFieldFromPipeString(Line, 6));
+                        HighLayerId := FootprintLayer(PcbLib, FieldValue, LayerNames);
+                        if (HighLayerId = eNoLayer) then LayerId := eNoLayer;
+                    end;
+                    if (LayerId = eNoLayer) then
+                    begin
+                        Problems.Add('"' + JSONEscapeString(LibComp.Name + ': line ' + IntToStr(i + 1) + ': ' + Kind +
+                            ' left out - unknown layer "' + FieldValue + '"') + '"');
+                        Kind := '';
+                    end;
+                end;
+
                 if (Kind = 'FPLIB') then
                 begin
                     // Stop unless that library is now the focused one -
@@ -127,6 +285,9 @@ begin
                 end
                 else if (Kind = 'FOOTPRINT') or (Kind = 'EDITFOOTPRINT') then
                 begin
+                    if NeedSnap then
+                        AnchorJustifiedTexts(PcbLib, LibComp);
+                    NeedSnap := False;
                     PcbLib := GetPcbLibSafe(0);
                     // Focus can drift between chunks - retry via the opened
                     // document before giving up
@@ -163,7 +324,7 @@ begin
                             // library origin), and writes it back to the
                             // footprint when another one is shown
                             if (PcbLib.CurrentComponent <> nil) then
-                                if (PcbLib.CurrentComponent.I_ObjectAddress = LibComp.I_ObjectAddress) then
+                                if SameFootprint(PcbLib.CurrentComponent, LibComp) then
                                 begin
                                     Shown := True;
                                     OX := PcbLib.Board.XOrigin;
@@ -177,7 +338,6 @@ begin
                         LibComp.Name := Trim(GetFieldFromPipeString(Line, 1));
                         LibComp.Description := GetFieldFromPipeString(Line, 2);
                         PcbLib.RegisterComponent(LibComp);
-                        PCBServer.SendMessageToRobots(PcbLib.Board.I_ObjectAddress, c_Broadcast, PCBM_BoardRegisteration, LibComp.I_ObjectAddress);
                         CreatedCount := CreatedCount + 1;
                     end;
                 end
@@ -203,7 +363,7 @@ begin
                                            MilsToCoord(SafeStrToFloat(Trim(GetFieldFromPipeString(Line, 6)))));
                             Body.Model := Model;
                             Body.SetState_FromModel;
-                            Body.Layer := String2Layer(Trim(GetFieldFromPipeString(Line, 2)));
+                            Body.Layer := LayerId;
                             Body.MoveByXY(OX + MilsToCoord(SafeStrToFloat(Trim(GetFieldFromPipeString(Line, 7)))),
                                           OY + MilsToCoord(SafeStrToFloat(Trim(GetFieldFromPipeString(Line, 8)))));
                             // Added to the footprint itself, a body for the
@@ -216,7 +376,6 @@ begin
                             else
                             begin
                                 LibComp.AddPCBObject(Body);
-                                PCBServer.SendMessageToRobots(LibComp.I_ObjectAddress, c_Broadcast, PCBM_BoardRegisteration, Body.I_ObjectAddress);
                             end;
                             ModelCount := ModelCount + 1;
                         end;
@@ -239,7 +398,7 @@ begin
                         Pad.Mode := ePadMode_Simple;
                     Pad.x := MilsToCoord(SafeStrToFloat(Trim(GetFieldFromPipeString(Line, 2))));
                     Pad.y := MilsToCoord(SafeStrToFloat(Trim(GetFieldFromPipeString(Line, 3))));
-                    Pad.Layer := String2Layer(Trim(GetFieldFromPipeString(Line, 5)));
+                    Pad.Layer := LayerId;
                     Pad.Plated := (Trim(GetFieldFromPipeString(Line, 6)) = '1');
                     Pad.HoleSize := MilsToCoord(SafeStrToFloat(Trim(GetFieldFromPipeString(Line, 7))));
                     Pad.HoleType := StrToInt(Trim(GetFieldFromPipeString(Line, 8)));
@@ -271,7 +430,6 @@ begin
                     // Every pad the tool creates is locked
                     Pad.Moveable := False;
                     LibComp.AddPCBObject(Pad);
-                    PCBServer.SendMessageToRobots(LibComp.I_ObjectAddress, c_Broadcast, PCBM_BoardRegisteration, Pad.I_ObjectAddress);
                 end
                 else if (LibComp <> nil) and (Kind = 'TRACK') then
                 begin
@@ -281,9 +439,8 @@ begin
                     Track.x2 := MilsToCoord(SafeStrToFloat(Trim(GetFieldFromPipeString(Line, 3))));
                     Track.y2 := MilsToCoord(SafeStrToFloat(Trim(GetFieldFromPipeString(Line, 4))));
                     Track.Width := MilsToCoord(SafeStrToFloat(Trim(GetFieldFromPipeString(Line, 5))));
-                    Track.Layer := String2Layer(Trim(GetFieldFromPipeString(Line, 6)));
+                    Track.Layer := LayerId;
                     LibComp.AddPCBObject(Track);
-                    PCBServer.SendMessageToRobots(LibComp.I_ObjectAddress, c_Broadcast, PCBM_BoardRegisteration, Track.I_ObjectAddress);
                 end
                 else if (LibComp <> nil) and (Kind = 'ARC') then
                 begin
@@ -294,9 +451,8 @@ begin
                     Arc.StartAngle := SafeStrToFloat(Trim(GetFieldFromPipeString(Line, 4)));
                     Arc.EndAngle := SafeStrToFloat(Trim(GetFieldFromPipeString(Line, 5)));
                     Arc.LineWidth := MilsToCoord(SafeStrToFloat(Trim(GetFieldFromPipeString(Line, 6))));
-                    Arc.Layer := String2Layer(Trim(GetFieldFromPipeString(Line, 7)));
+                    Arc.Layer := LayerId;
                     LibComp.AddPCBObject(Arc);
-                    PCBServer.SendMessageToRobots(LibComp.I_ObjectAddress, c_Broadcast, PCBM_BoardRegisteration, Arc.I_ObjectAddress);
                 end
                 else if (LibComp <> nil) and (Kind = 'FILL') then
                 begin
@@ -306,9 +462,8 @@ begin
                     Fill.x2Location := MilsToCoord(SafeStrToFloat(Trim(GetFieldFromPipeString(Line, 3))));
                     Fill.y2Location := MilsToCoord(SafeStrToFloat(Trim(GetFieldFromPipeString(Line, 4))));
                     Fill.Rotation := SafeStrToFloat(Trim(GetFieldFromPipeString(Line, 5)));
-                    Fill.Layer := String2Layer(Trim(GetFieldFromPipeString(Line, 6)));
+                    Fill.Layer := LayerId;
                     LibComp.AddPCBObject(Fill);
-                    PCBServer.SendMessageToRobots(LibComp.I_ObjectAddress, c_Broadcast, PCBM_BoardRegisteration, Fill.I_ObjectAddress);
                 end
                 else if (LibComp <> nil) and (Kind = 'VIA') then
                 begin
@@ -317,10 +472,9 @@ begin
                     Via.y := MilsToCoord(SafeStrToFloat(Trim(GetFieldFromPipeString(Line, 2))));
                     Via.Size := MilsToCoord(SafeStrToFloat(Trim(GetFieldFromPipeString(Line, 3))));
                     Via.HoleSize := MilsToCoord(SafeStrToFloat(Trim(GetFieldFromPipeString(Line, 4))));
-                    Via.LowLayer := String2Layer(Trim(GetFieldFromPipeString(Line, 5)));
-                    Via.HighLayer := String2Layer(Trim(GetFieldFromPipeString(Line, 6)));
+                    Via.LowLayer := LayerId;
+                    Via.HighLayer := HighLayerId;
                     LibComp.AddPCBObject(Via);
-                    PCBServer.SendMessageToRobots(LibComp.I_ObjectAddress, c_Broadcast, PCBM_BoardRegisteration, Via.I_ObjectAddress);
                 end
                 else if (LibComp <> nil) and (Kind = 'REGION') then
                 begin
@@ -334,10 +488,9 @@ begin
                         V := V + 2;
                     end;
                     Region.SetOutlineContour(Contour);
-                    Region.Layer := String2Layer(Trim(GetFieldFromPipeString(Line, 1)));
+                    Region.Layer := LayerId;
                     Region.Kind := StrToInt(Trim(GetFieldFromPipeString(Line, 2)));
                     LibComp.AddPCBObject(Region);
-                    PCBServer.SendMessageToRobots(LibComp.I_ObjectAddress, c_Broadcast, PCBM_BoardRegisteration, Region.I_ObjectAddress);
                 end
                 else if (LibComp <> nil) and (Kind = 'TEXT') then
                 begin
@@ -346,15 +499,28 @@ begin
                     Text.YLocation := MilsToCoord(SafeStrToFloat(Trim(GetFieldFromPipeString(Line, 2))));
                     Text.Size := MilsToCoord(SafeStrToFloat(Trim(GetFieldFromPipeString(Line, 3))));
                     Text.Width := MilsToCoord(SafeStrToFloat(Trim(GetFieldFromPipeString(Line, 4))));
-                    Text.Layer := String2Layer(Trim(GetFieldFromPipeString(Line, 6)));
+                    Text.Layer := LayerId;
                     Text.MirrorFlag := (Trim(GetFieldFromPipeString(Line, 7)) = '1');
                     Text.UseTTFonts := (Trim(GetFieldFromPipeString(Line, 8)) = '1');
                     // <NL> placeholder carries embedded newlines through the
                     // line-based spec file
                     Text.Text := StringReplace(GetFieldFromPipeString(Line, 9), '<NL>', #13#10, REPLACEALL);
                     Text.Rotation := SafeStrToFloat(Trim(GetFieldFromPipeString(Line, 5)));
+                    // Optional justification: the point of the text at x|y
+                    FieldValue := Trim(GetFieldFromPipeString(Line, 10));
+                    Matched := False;
+                    if (FieldValue <> '') then
+                    begin
+                        Matched := SetPcbTextJustification(Text, FieldValue);
+                        if not Matched then
+                            Problems.Add('"' + JSONEscapeString(LibComp.Name + ': unknown justification ' + FieldValue +
+                                ' for TEXT, left without one') + '"');
+                    end;
                     LibComp.AddPCBObject(Text);
-                    PCBServer.SendMessageToRobots(LibComp.I_ObjectAddress, c_Broadcast, PCBM_BoardRegisteration, Text.I_ObjectAddress);
+                    // Its justified point is put at x|y when the footprint
+                    // is complete
+                    if Matched then
+                        NeedSnap := True;
                 end;
             except
                 PrimErrors := PrimErrors + 1;
@@ -363,6 +529,8 @@ begin
             end;
         end;
 
+        if NeedSnap then
+            AnchorJustifiedTexts(PcbLib, LibComp);
         PCBServer.PostProcess;
         if (LibComp <> nil) and (PcbLib <> nil) then
         begin
@@ -391,6 +559,7 @@ begin
         FailedArray.Free;
         ResultProps.Free;
         Problems.Free;
+        LayerNames.Free;
     end;
 end;
 
@@ -518,7 +687,7 @@ begin
                     OX := 0;
                     OY := 0;
                     if (PcbLib.CurrentComponent <> nil) then
-                        if (PcbLib.CurrentComponent.I_ObjectAddress = LibComp.I_ObjectAddress) then
+                        if SameFootprint(PcbLib.CurrentComponent, LibComp) then
                         begin
                             OX := PcbLib.Board.XOrigin;
                             OY := PcbLib.Board.YOrigin;
@@ -603,14 +772,26 @@ begin
                                 begin
                                     AddJSONProperty(PrimProps, 'type', 'text');
                                     AddJSONProperty(PrimProps, 'text', Prim.Text);
-                                    AddJSONNumber(PrimProps, 'x', CoordToMils(Prim.XLocation - OX));
-                                    AddJSONNumber(PrimProps, 'y', CoordToMils(Prim.YLocation - OY));
+                                    // A justified text is held by its snap
+                                    // point, as the Properties panel shows it
+                                    if (PcbTextJustificationName(Prim) <> '') then
+                                    begin
+                                        AddJSONNumber(PrimProps, 'x', CoordToMils(Prim.SnapPointX - OX));
+                                        AddJSONNumber(PrimProps, 'y', CoordToMils(Prim.SnapPointY - OY));
+                                    end
+                                    else
+                                    begin
+                                        AddJSONNumber(PrimProps, 'x', CoordToMils(Prim.XLocation - OX));
+                                        AddJSONNumber(PrimProps, 'y', CoordToMils(Prim.YLocation - OY));
+                                    end;
                                     AddJSONNumber(PrimProps, 'size', CoordToMils(Prim.Size));
                                     AddJSONNumber(PrimProps, 'width', CoordToMils(Prim.Width));
                                     AddJSONNumber(PrimProps, 'rotation', Prim.Rotation);
                                     AddJSONProperty(PrimProps, 'layer', Layer2String(Prim.Layer));
                                     AddJSONBoolean(PrimProps, 'mirror', Prim.MirrorFlag);
                                     AddJSONBoolean(PrimProps, 'ttf', Prim.UseTTFonts);
+                                    if (PcbTextJustificationName(Prim) <> '') then
+                                        AddJSONProperty(PrimProps, 'justification', PcbTextJustificationName(Prim));
                                 end;
                                 eRegionObject:
                                 begin
@@ -934,17 +1115,60 @@ begin
     end;
 end;
 
+// Name of an Altium dielectric type. Rigid-flex stacks can hold real
+// dielectrics with type 0 (eNoDielectric), so callers decide whether a
+// dielectric exists from its position and height, not from this type.
+function StackupDielectricTypeName(DielectricType): String;
+begin
+    if DielectricType = eCore then
+        Result := 'Core'
+    else if DielectricType = ePrePreg then
+        Result := 'PrePreg'
+    else if DielectricType = eSurfaceMaterial then
+        Result := 'Surface Material'
+    else
+        Result := 'Unspecified';
+end;
+
+// JSON for a surface dielectric (solder mask), or null when it has no height
+function StackupSurfaceJSON(DielObj): String;
+var
+    Props : TStringList;
+begin
+    Result := 'null';
+    if DielObj = nil then Exit;
+    if DielObj.DielectricHeight <= 0 then Exit;
+
+    Props := TStringList.Create;
+    try
+        AddJSONProperty(Props, 'type', StackupDielectricTypeName(DielObj.DielectricType));
+        AddJSONProperty(Props, 'material', DielObj.DielectricMaterial);
+        AddJSONNumber(Props, 'height_mils', DielObj.DielectricHeight / 10000);
+        AddJSONNumber(Props, 'height_um', DielObj.DielectricHeight * 0.00254);
+        AddJSONNumber(Props, 'dielectric_constant', DielObj.DielectricConstant);
+        Result := Trim(BuildJSONObject(Props, 1));
+    finally
+        Props.Free;
+    end;
+end;
+
 // Function to get detailed layer stackup information
 function GetPCBLayerStackup(ROOT_DIR): String;
 var
     Board           : IPCB_Board;
-    LayerIterator   : IPCB_LayerObjectIterator;
+    TheLayerStack   : IPCB_LayerStack_V7;
     LayerObject     : IPCB_LayerObject;
+    NextLayerObject : IPCB_LayerObject;
+    DielObj         : IPCB_DielectricObject;
     StackupArray    : TStringList;
     LayerProps      : TStringList;
     OutputLines     : TStringList;
+    TopSurface      : String;
+    BottomSurface   : String;
     TotalThickness  : Double;
+    SurfaceThickness: Double;
     LayerCount      : Integer;
+    SubstackCount   : Integer;
 begin
     Result := '';
 
@@ -956,20 +1180,26 @@ begin
         Exit;
     end;
 
+    TheLayerStack := Board.LayerStack_V7;
+    if (TheLayerStack = nil) then
+    begin
+        Result := '{"error": "Failed to retrieve layer stack"}';
+        Exit;
+    end;
+
     // Create arrays for stackup data
     StackupArray := TStringList.Create;
     TotalThickness := 0;
+    SurfaceThickness := 0;
     LayerCount := 0;
-    
+
     try
-        // Get the electrical layer iterator
-        LayerIterator := Board.ElectricalLayerIterator;
-        
-        // Process each electrical layer
-        while LayerIterator.Next do
+        // Walk the copper layers from top to bottom
+        LayerObject := TheLayerStack.FirstLayer;
+        while (LayerObject <> nil) do
         begin
-            LayerObject := LayerIterator.LayerObject;
-            
+            NextLayerObject := TheLayerStack.NextLayer(LayerObject);
+
             // Create layer properties
             LayerProps := TStringList.Create;
             try
@@ -979,28 +1209,23 @@ begin
                 AddJSONProperty(LayerProps, 'material_type', 'Copper');
                 AddJSONNumber(LayerProps, 'copper_thickness_mils', LayerObject.CopperThickness / 10000);
                 AddJSONNumber(LayerProps, 'copper_thickness_um', LayerObject.CopperThickness * 0.00254);
-                
+
                 // Add copper thickness to total
                 TotalThickness := TotalThickness + (LayerObject.CopperThickness / 10000);
-                
-                // Dielectric information (if present)
-                if LayerObject.Dielectric.DielectricType <> eNoDielectric then
+
+                // The dielectric below this layer. The last copper layer has
+                // none in the stack, though its object can keep a stale height.
+                DielObj := LayerObject.Dielectric;
+                if (NextLayerObject <> nil) and (DielObj.DielectricHeight > 0) then
                 begin
-                    case LayerObject.Dielectric.DielectricType of
-                        eCore: AddJSONProperty(LayerProps, 'dielectric_type', 'Core');
-                        ePrePreg: AddJSONProperty(LayerProps, 'dielectric_type', 'PrePreg');
-                        eSurfaceMaterial: AddJSONProperty(LayerProps, 'dielectric_type', 'Surface Material');
-                    else
-                        AddJSONProperty(LayerProps, 'dielectric_type', 'Unknown');
-                    end;
-                    
-                    AddJSONProperty(LayerProps, 'dielectric_material', LayerObject.Dielectric.DielectricMaterial);
-                    AddJSONNumber(LayerProps, 'dielectric_height_mils', LayerObject.Dielectric.DielectricHeight / 10000);
-                    AddJSONNumber(LayerProps, 'dielectric_height_um', LayerObject.Dielectric.DielectricHeight * 0.00254);
-                    AddJSONNumber(LayerProps, 'dielectric_constant', LayerObject.Dielectric.DielectricConstant);
-                    
+                    AddJSONProperty(LayerProps, 'dielectric_type', StackupDielectricTypeName(DielObj.DielectricType));
+                    AddJSONProperty(LayerProps, 'dielectric_material', DielObj.DielectricMaterial);
+                    AddJSONNumber(LayerProps, 'dielectric_height_mils', DielObj.DielectricHeight / 10000);
+                    AddJSONNumber(LayerProps, 'dielectric_height_um', DielObj.DielectricHeight * 0.00254);
+                    AddJSONNumber(LayerProps, 'dielectric_constant', DielObj.DielectricConstant);
+
                     // Add dielectric thickness to total
-                    TotalThickness := TotalThickness + (LayerObject.Dielectric.DielectricHeight / 10000);
+                    TotalThickness := TotalThickness + (DielObj.DielectricHeight / 10000);
                 end
                 else
                 begin
@@ -1010,29 +1235,53 @@ begin
                     AddJSONNumber(LayerProps, 'dielectric_height_um', 0);
                     AddJSONNumber(LayerProps, 'dielectric_constant', 0);
                 end;
-                
+
                 // Add layer order
                 AddJSONInteger(LayerProps, 'layer_order', LayerCount + 1);
-                
+
                 // Add to stackup array
                 StackupArray.Add(BuildJSONObject(LayerProps, 1));
                 LayerCount := LayerCount + 1;
             finally
                 LayerProps.Free;
             end;
+
+            LayerObject := NextLayerObject;
         end;
-        
+
+        // Solder mask on the outer faces
+        TopSurface := StackupSurfaceJSON(TheLayerStack.DielectricTop);
+        BottomSurface := StackupSurfaceJSON(TheLayerStack.DielectricBottom);
+        if TopSurface <> 'null' then
+            SurfaceThickness := SurfaceThickness + (TheLayerStack.DielectricTop.DielectricHeight / 10000);
+        if BottomSurface <> 'null' then
+            SurfaceThickness := SurfaceThickness + (TheLayerStack.DielectricBottom.DielectricHeight / 10000);
+
+        // More than one substack means rigid-flex: these figures are the
+        // board's master stack, and a given region may use only part of it
+        SubstackCount := 1;
+        try
+            SubstackCount := Board.MasterLayerStack.SubstackCount;
+        except
+            SubstackCount := 1;
+        end;
+
         // Create final stackup object with summary
         LayerProps := TStringList.Create;
         try
             AddJSONInteger(LayerProps, 'total_layers', LayerCount);
-            AddJSONNumber(LayerProps, 'total_thickness_mils', TotalThickness);
-            AddJSONNumber(LayerProps, 'total_thickness_mm', TotalThickness * 0.0254);
+            AddJSONNumber(LayerProps, 'total_thickness_mils', TotalThickness + SurfaceThickness);
+            AddJSONNumber(LayerProps, 'total_thickness_mm', (TotalThickness + SurfaceThickness) * 0.0254);
+            AddJSONNumber(LayerProps, 'thickness_without_soldermask_mils', TotalThickness);
+            AddJSONNumber(LayerProps, 'thickness_without_soldermask_mm', TotalThickness * 0.0254);
+            AddJSONInteger(LayerProps, 'substack_count', SubstackCount);
             AddJSONProperty(LayerProps, 'board_name', ExtractFileName(Board.FileName));
-            
+            LayerProps.Add('"top_surface_dielectric": ' + TopSurface);
+            LayerProps.Add('"bottom_surface_dielectric": ' + BottomSurface);
+
             // Add the layers array
             LayerProps.Add(BuildJSONArray(StackupArray, 'layers'));
-            
+
             // Build the final JSON
             OutputLines := TStringList.Create;
             try
@@ -2477,7 +2726,6 @@ begin
             Pad.Moveable := False;
 
             LibComp.AddPCBObject(Pad);
-            PCBServer.SendMessageToRobots(LibComp.I_ObjectAddress, c_Broadcast, PCBM_BoardRegisteration, Pad.I_ObjectAddress);
 
             if (XMM - WMM/2) < MinX then MinX := XMM - WMM/2;
             if (YMM - HMM/2) < MinY then MinY := YMM - HMM/2;
@@ -2508,7 +2756,6 @@ begin
         Track.x2 := MMsToCoord(CrtX2); Track.y2 := MMsToCoord(CrtY1);
         Track.Width := TrackWidth;
         LibComp.AddPCBObject(Track);
-        PCBServer.SendMessageToRobots(LibComp.I_ObjectAddress, c_Broadcast, PCBM_BoardRegisteration, Track.I_ObjectAddress);
 
         Track := PCBServer.PCBObjectFactory(eTrackObject, eNoDimension, eCreate_Default);
         Track.Layer := ILayer.MechanicalLayer(15);
@@ -2516,7 +2763,6 @@ begin
         Track.x2 := MMsToCoord(CrtX2); Track.y2 := MMsToCoord(CrtY2);
         Track.Width := TrackWidth;
         LibComp.AddPCBObject(Track);
-        PCBServer.SendMessageToRobots(LibComp.I_ObjectAddress, c_Broadcast, PCBM_BoardRegisteration, Track.I_ObjectAddress);
 
         Track := PCBServer.PCBObjectFactory(eTrackObject, eNoDimension, eCreate_Default);
         Track.Layer := ILayer.MechanicalLayer(15);
@@ -2524,7 +2770,6 @@ begin
         Track.x2 := MMsToCoord(CrtX1); Track.y2 := MMsToCoord(CrtY2);
         Track.Width := TrackWidth;
         LibComp.AddPCBObject(Track);
-        PCBServer.SendMessageToRobots(LibComp.I_ObjectAddress, c_Broadcast, PCBM_BoardRegisteration, Track.I_ObjectAddress);
 
         Track := PCBServer.PCBObjectFactory(eTrackObject, eNoDimension, eCreate_Default);
         Track.Layer := ILayer.MechanicalLayer(15);
@@ -2532,7 +2777,6 @@ begin
         Track.x2 := MMsToCoord(CrtX2); Track.y2 := MMsToCoord(CrtY2);
         Track.Width := TrackWidth;
         LibComp.AddPCBObject(Track);
-        PCBServer.SendMessageToRobots(LibComp.I_ObjectAddress, c_Broadcast, PCBM_BoardRegisteration, Track.I_ObjectAddress);
 
         // Silkscreen on TopOverlay (inset 0.1mm from courtyard)
         Track := PCBServer.PCBObjectFactory(eTrackObject, eNoDimension, eCreate_Default);
@@ -2541,7 +2785,6 @@ begin
         Track.x2 := MMsToCoord(CrtX2-0.1); Track.y2 := MMsToCoord(CrtY1+0.1);
         Track.Width := TrackWidth;
         LibComp.AddPCBObject(Track);
-        PCBServer.SendMessageToRobots(LibComp.I_ObjectAddress, c_Broadcast, PCBM_BoardRegisteration, Track.I_ObjectAddress);
 
         Track := PCBServer.PCBObjectFactory(eTrackObject, eNoDimension, eCreate_Default);
         Track.Layer := SilkLayer;
@@ -2549,7 +2792,6 @@ begin
         Track.x2 := MMsToCoord(CrtX2-0.1); Track.y2 := MMsToCoord(CrtY2-0.1);
         Track.Width := TrackWidth;
         LibComp.AddPCBObject(Track);
-        PCBServer.SendMessageToRobots(LibComp.I_ObjectAddress, c_Broadcast, PCBM_BoardRegisteration, Track.I_ObjectAddress);
 
         // Left silk — split to mark pin 1 (gap at top-left corner for pin 1 indicator)
         Track := PCBServer.PCBObjectFactory(eTrackObject, eNoDimension, eCreate_Default);
@@ -2558,7 +2800,6 @@ begin
         Track.x2 := MMsToCoord(CrtX1+0.1); Track.y2 := MMsToCoord(CrtY2-0.6);
         Track.Width := TrackWidth;
         LibComp.AddPCBObject(Track);
-        PCBServer.SendMessageToRobots(LibComp.I_ObjectAddress, c_Broadcast, PCBM_BoardRegisteration, Track.I_ObjectAddress);
 
         // Right silk
         Track := PCBServer.PCBObjectFactory(eTrackObject, eNoDimension, eCreate_Default);
@@ -2567,10 +2808,8 @@ begin
         Track.x2 := MMsToCoord(CrtX2-0.1); Track.y2 := MMsToCoord(CrtY2-0.1);
         Track.Width := TrackWidth;
         LibComp.AddPCBObject(Track);
-        PCBServer.SendMessageToRobots(LibComp.I_ObjectAddress, c_Broadcast, PCBM_BoardRegisteration, Track.I_ObjectAddress);
 
         // Register with library board, navigate, and refresh
-        PCBServer.SendMessageToRobots(PcbLib.Board.I_ObjectAddress, c_Broadcast, PCBM_BoardRegisteration, LibComp.I_ObjectAddress);
         PCBServer.PostProcess;
         PcbLib.CurrentComponent := LibComp;
         PcbLib.Board.ViewManager_FullUpdate;
@@ -5122,18 +5361,22 @@ begin
     end;
 end;
 
-// Altium's query engine, as the PCB Filter panel runs it: PCB:RunQuery with
-// Apply selects the objects an expression matches, which are read from the
-// selection. The engine reads bare numbers in its own unit, which is not the
+// Altium's query engine, as rule scopes use it: a rule that is added to the
+// board for the length of the call, disabled, carries the expression as its
+// scope, and CheckUnaryScope asks the engine about each object. The rule is
+// taken off again before the call returns, and the board's modified flag is
+// put back. The engine reads bare numbers in its own unit, which is not the
 // board's display unit (a board shown in mil queried in mm), so it is found
-// once per call by asking for a known via or track size.
+// once per call by asking about a known via or track size.
 //
-// Queries change the selection and apply a filter. Each call saves the
-// user's selection first, in memory and as object addresses in StoreFile,
-// and selects it again and clears the filter when done. A call the server
-// stops (an expression Altium cannot evaluate) never gets there: query_restore,
-// or the next query call, selects it again from StoreFile. A filter the user
-// had applied cannot be read by a script, so it is cleared, not restored.
+// The PCB Filter panel's own process (PCB:RunQuery) is not used: on an
+// Altium with global script projects it creates every form of every one of
+// them on each query and never frees them, about a hundred window handles a
+// query, until Altium runs out. This way also leaves the user's selection
+// and applied filter alone.
+//
+// A call that is stopped half way leaves the rule on the board: the next
+// query call, or query_restore, takes it off.
 
 // Number as the query engine reads it: always a dot, whatever the locale
 function QueryNumber(V: Double): String;
@@ -5141,121 +5384,207 @@ begin
     Result := StringReplace(FormatFloat('0.######', V), DecimalSeparator, '.', REPLACEALL);
 end;
 
-procedure QueryClearFilter(Dummy: Integer);
+function QueryRuleName(Dummy: Integer): String;
 begin
-    ResetParameters;
-    AddStringParameter('Clear', 'True');
-    RunProcess('PCB:RunQuery');
+    Result := 'MCP query (temporary)';
 end;
 
-// The objects Expr matches, in Found; the selection is left empty
-procedure RunBoardQuery(Board: IPCB_Board; Expr: String; Found: TInterfaceList);
+// Takes every temporary query rule off the board; how many there were
+function QueryDropRules(Board: IPCB_Board): Integer;
 var
-    i : Integer;
+    Iterator : IPCB_BoardIterator;
+    Rule     : IPCB_Rule;
+    Rules    : TInterfaceList;
+    i        : Integer;
 begin
-    Board.SelectedObjects_Clear;
+    Rules := TInterfaceList.Create;
     try
-        ResetParameters;
-        AddStringParameter('Apply', 'True');
-        AddStringParameter('Expr', Expr);
-        AddStringParameter('Select', 'True');
-        RunProcess('PCB:RunQuery');
-        for i := 0 to Board.SelectecObjectCount - 1 do
-            Found.Add(Board.SelectecObject[i]);
+        Iterator := Board.BoardIterator_Create;
+        Iterator.AddFilter_ObjectSet(MkSet(eRuleObject));
+        Iterator.AddFilter_LayerSet(AllLayers);
+        Iterator.AddFilter_Method(eProcessAll);
+        Rule := Iterator.FirstPCBObject;
+        while Rule <> nil do
+        begin
+            if Rule.Name = QueryRuleName(0) then Rules.Add(Rule);
+            Rule := Iterator.NextPCBObject;
+        end;
+        Board.BoardIterator_Destroy(Iterator);
+        Result := Rules.Count;
+        if Result > 0 then
+        begin
+            PCBServer.PreProcess;
+            for i := 0 to Rules.Count - 1 do
+            begin
+                Rule := Rules.Items[i];
+                Board.RemovePCBObject(Rule);
+                PCBServer.DestroyPCBObject(Rule);
+            end;
+            PCBServer.PostProcess;
+        end;
     finally
-        Board.SelectedObjects_Clear;
-        QueryClearFilter(0);
+        Rules.Free;
     end;
 end;
 
-// Selects again what a stopped query call saved in StoreFile for this board,
-// clears the filter and deletes the file. How many objects were selected,
-// or -1 when nothing was saved for this board.
-function QueryRestoreSelection(Board: IPCB_Board; StoreFile: String): Integer;
+// 'True' or 'False': the modified flag of the board's document ('' when the
+// document is not found), and putting it back
+function QueryModifiedFlag(Board: IPCB_Board): String;
 var
-    Lines    : TStringList;
+    Doc : IServerDocument;
+begin
+    Result := '';
+    Doc := Client.GetDocumentByPath(Board.FileName);
+    if Doc <> nil then
+        if Doc.Modified then Result := 'True' else Result := 'False';
+end;
+
+procedure QueryPutModifiedFlag(Board: IPCB_Board; Flag: String);
+var
+    Doc : IServerDocument;
+begin
+    if Flag = '' then Exit;
+    Doc := Client.GetDocumentByPath(Board.FileName);
+    if Doc <> nil then
+        if Doc.Modified <> (Flag = 'True') then Doc.Modified := (Flag = 'True');
+end;
+
+// The temporary rule with Expr as its scope, on the board; nil, with
+// Altium's message in Errors, when Altium does not take the expression. The
+// scope is only compiled when the rule goes on the board between PreProcess
+// and PostProcess: a rule that is not on the board matches everything.
+function QueryAddRule(Board: IPCB_Board; Expr: String; Errors: TStringList): IPCB_Rule;
+var
+    Rule : IPCB_Rule;
+begin
+    Result := nil;
+    QueryDropRules(Board);
+    try
+        PCBServer.PreProcess;
+        Rule := PCBServer.PCBRuleFactory(eRule_MaxMinWidth);
+        Rule.Name := QueryRuleName(0);
+        Rule.Enabled := False;
+        Rule.Scope1Expression := Expr;
+        Board.AddPCBObject(Rule);
+        PCBServer.PostProcess;
+        Result := Rule;
+    except
+        Errors.Add(ExceptionMessage);
+        try
+            PCBServer.PostProcess;
+        except
+        end;
+        QueryDropRules(Board);
+    end;
+end;
+
+procedure QueryRemoveRule(Board: IPCB_Board; Rule: IPCB_Rule);
+begin
+    PCBServer.PreProcess;
+    Board.RemovePCBObject(Rule);
+    PCBServer.PostProcess;
+    PCBServer.DestroyPCBObject(Rule);
+end;
+
+// The objects Expr matches, in Found. '' or Altium's message for an
+// expression it cannot evaluate (Found is then empty). As in the PCB Filter
+// panel, a polygon pour counts as matched when one of its poured regions is.
+function RunBoardQuery(Board: IPCB_Board; Expr: String; Found: TInterfaceList): String;
+var
     Iterator : IPCB_BoardIterator;
     Prim     : IPCB_Primitive;
+    Rule     : IPCB_Rule;
+    Errors   : TStringList;
+    Polys    : TInterfaceList;
+    Flag     : String;
+    i        : Integer;
 begin
-    Result := -1;
-    if not FileExists(StoreFile) then Exit;
-    Lines := TStringList.Create;
+    Result := '';
+    Flag := QueryModifiedFlag(Board);
+    Errors := TStringList.Create;
+    Polys := TInterfaceList.Create;
     try
-        Lines.LoadFromFile(StoreFile);
-        if Lines.Count = 0 then Exit;
-        // Saved for another board: left for a query call on that board
-        if UpperCase(Lines[0]) <> UpperCase(Board.FileName) then Exit;
-        Lines.Delete(0);
-        Lines.Sorted := True;
-        Result := 0;
-        Board.SelectedObjects_Clear;
-        QueryClearFilter(0);
-        if Lines.Count > 0 then
+        Rule := QueryAddRule(Board, Expr, Errors);
+        if Rule <> nil then
         begin
             Iterator := Board.BoardIterator_Create;
             Iterator.AddFilter_ObjectSet(MkSet(eArcObject, ePadObject, eViaObject, eTrackObject, eTextObject,
-                eFillObject, eComponentObject, ePolyObject, eRegionObject, eDimensionObject, eComponentBodyObject));
+                eFillObject, eComponentObject, ePolyObject, eRegionObject, eComponentBodyObject, eDimensionObject,
+                eCoordinateObject, eNetObject, eClassObject, eRuleObject, eDifferentialPairObject, eViolationObject,
+                eConnectionObject, eFromToObject, eEmbeddedBoardObject, eSplitPlaneObject));
             Iterator.AddFilter_LayerSet(AllLayers);
             Iterator.AddFilter_Method(eProcessAll);
-            Prim := Iterator.FirstPCBObject;
-            while Prim <> nil do
-            begin
-                if Lines.IndexOf(IntToStr(Prim.I_ObjectAddress)) >= 0 then
+            try
+                Prim := Iterator.FirstPCBObject;
+                while Prim <> nil do
                 begin
-                    Prim.Selected := True;
-                    Result := Result + 1;
+                    if Prim.I_ObjectAddress <> Rule.I_ObjectAddress then
+                        if Rule.CheckUnaryScope(Prim) then
+                        begin
+                            Found.Add(Prim);
+                            if Prim.ObjectId = eRegionObject then
+                                if Prim.InPolygon and (Prim.Polygon <> nil) then
+                                    if Polys.IndexOf(Prim.Polygon) < 0 then Polys.Add(Prim.Polygon);
+                        end;
+                    Prim := Iterator.NextPCBObject;
                 end;
-                Prim := Iterator.NextPCBObject;
+            except
+                Errors.Add(ExceptionMessage);
             end;
             Board.BoardIterator_Destroy(Iterator);
+            QueryRemoveRule(Board, Rule);
         end;
-        DeleteFile(StoreFile);
-    finally
-        Lines.Free;
-    end;
-end;
-
-// Saves the selection in Saved and in StoreFile, first selecting again what
-// a stopped call left in StoreFile
-procedure QuerySaveSelection(Board: IPCB_Board; StoreFile: String; Saved: TInterfaceList);
-var
-    Lines : TStringList;
-    Prim  : IPCB_Primitive;
-    i     : Integer;
-begin
-    QueryRestoreSelection(Board, StoreFile);
-    Lines := TStringList.Create;
-    try
-        Lines.Add(Board.FileName);
-        for i := 0 to Board.SelectecObjectCount - 1 do
+        if Errors.Count > 0 then
         begin
-            Prim := Board.SelectecObject[i];
-            Saved.Add(Prim);
-            Lines.Add(IntToStr(Prim.I_ObjectAddress));
-        end;
-        Lines.SaveToFile(StoreFile);
+            Result := Errors[0];
+            if Result = '' then Result := 'no message';
+            Found.Clear;
+        end
+        else
+            for i := 0 to Polys.Count - 1 do
+                if Found.IndexOf(Polys.Items[i]) < 0 then Found.Add(Polys.Items[i]);
     finally
-        Lines.Free;
+        Errors.Free;
+        Polys.Free;
+        QueryPutModifiedFlag(Board, Flag);
     end;
 end;
 
-// Selects again what QuerySaveSelection saved, with the filter cleared
-procedure QueryEndSelection(Board: IPCB_Board; StoreFile: String; Saved: TInterfaceList);
+// Whether Expr matches Prim (False too when Altium cannot evaluate it)
+function QueryMatchesObject(Board: IPCB_Board; Expr: String; Prim: IPCB_Primitive): Boolean;
 var
-    i : Integer;
+    Rule   : IPCB_Rule;
+    Errors : TStringList;
+    Flag   : String;
 begin
-    Board.SelectedObjects_Clear;
-    for i := 0 to Saved.Count - 1 do
-        Saved.Items[i].Selected := True;
-    DeleteFile(StoreFile);
+    Result := False;
+    Flag := QueryModifiedFlag(Board);
+    Errors := TStringList.Create;
+    try
+        Rule := QueryAddRule(Board, Expr, Errors);
+        if Rule <> nil then
+        begin
+            try
+                Result := Rule.CheckUnaryScope(Prim);
+            except
+                Result := False;
+            end;
+            QueryRemoveRule(Board, Rule);
+        end;
+    finally
+        Errors.Free;
+        QueryPutModifiedFlag(Board, Flag);
+    end;
 end;
 
-// query_restore: the selection a stopped query call left behind
-function QueryRestore(StoreFile: String): String;
+// query_restore: takes off a temporary rule that a stopped query call left
+// on the board
+function QueryRestore(Dummy: Integer): String;
 var
     Board : IPCB_Board;
     Props : TStringList;
     Count : Integer;
+    Flag  : String;
 begin
     Board := GetBoardSafe(0);
     if Board = nil then
@@ -5263,12 +5592,16 @@ begin
         Result := 'ERROR: No PCB document is focused';
         Exit;
     end;
-    Count := QueryRestoreSelection(Board, StoreFile);
+    Flag := QueryModifiedFlag(Board);
+    Count := QueryDropRules(Board);
+    // The stopped call would have put the flag back; a board that had no
+    // other change is not known here, so the flag stays as Altium set it
+    if Count = 0 then QueryPutModifiedFlag(Board, Flag);
     Props := TStringList.Create;
     try
         AddJSONBoolean(Props, 'success', True);
-        AddJSONBoolean(Props, 'restored', Count >= 0);
-        if Count >= 0 then AddJSONInteger(Props, 'selected', Count);
+        AddJSONBoolean(Props, 'restored', Count > 0);
+        AddJSONInteger(Props, 'rules_removed', Count);
         Result := BuildJSONObject(Props);
     finally
         Props.Free;
@@ -5281,7 +5614,6 @@ function QueryUnit(Board: IPCB_Board): String;
 var
     Iterator : IPCB_BoardIterator;
     Prim     : IPCB_Primitive;
-    Found    : TInterfaceList;
     Prop, Kind : String;
     Size     : Integer;
 begin
@@ -5303,20 +5635,12 @@ begin
     begin
         Kind := 'IsTrack'; Prop := 'Width'; Size := Prim.Width;
     end;
-    Found := TInterfaceList.Create;
-    try
-        RunBoardQuery(Board, Kind + ' And (' + Prop + ' > ' + QueryNumber(CoordToMMs(Size) * 0.999) +
-                      ') And (' + Prop + ' < ' + QueryNumber(CoordToMMs(Size) * 1.001) + ')', Found);
-        if Found.Count > 0 then Result := 'mm'
-        else
-        begin
-            RunBoardQuery(Board, Kind + ' And (' + Prop + ' > ' + QueryNumber(CoordToMils(Size) * 0.999) +
-                          ') And (' + Prop + ' < ' + QueryNumber(CoordToMils(Size) * 1.001) + ')', Found);
-            if Found.Count > 0 then Result := 'mil';
-        end;
-    finally
-        Found.Free;
-    end;
+    if QueryMatchesObject(Board, Kind + ' And (' + Prop + ' > ' + QueryNumber(CoordToMMs(Size) * 0.999) +
+                          ') And (' + Prop + ' < ' + QueryNumber(CoordToMMs(Size) * 1.001) + ')', Prim) then
+        Result := 'mm'
+    else if QueryMatchesObject(Board, Kind + ' And (' + Prop + ' > ' + QueryNumber(CoordToMils(Size) * 0.999) +
+                               ') And (' + Prop + ' < ' + QueryNumber(CoordToMils(Size) * 1.001) + ')', Prim) then
+        Result := 'mil';
 end;
 
 // The board's own name of a layer ('GND1' for Mid Layer 1 on a board that
@@ -5470,14 +5794,13 @@ end;
 
 // query_objects: ExprMM and ExprMil are the expression with its unit values
 // written in mm and in mil; the one in the engine's unit is run. Area keeps
-// the objects touching it. StoreFile keeps the user's selection while the
-// queries run.
-function QueryObjects(ExprMM: String; ExprMil: String; Limit: Integer; Area: String; StoreFile: String): String;
+// the objects touching it.
+function QueryObjects(ExprMM: String; ExprMil: String; Limit: Integer; Area: String): String;
 var
     Board : IPCB_Board;
-    Found, Saved : TInterfaceList;
+    Found : TInterfaceList;
     Items, Kinds, Counts, Props : TStringList;
-    Units, Expr, Kind : String;
+    Units, Expr, Kind, Err : String;
     i, k, NoNet : Integer;
 begin
     Board := GetBoardSafe(0);
@@ -5487,20 +5810,19 @@ begin
         Exit;
     end;
     Found := TInterfaceList.Create;
-    Saved := TInterfaceList.Create;
     Items := TStringList.Create;
     Kinds := TStringList.Create;
     Counts := TStringList.Create;
     Props := TStringList.Create;
     try
-        QuerySaveSelection(Board, StoreFile, Saved);
-        try
-            Units := QueryUnit(Board);
-            if Units = 'mil' then Expr := ExprMil else Expr := ExprMM;
-            Expr := QueryLayerNames(Board, Expr);
-            RunBoardQuery(Board, Expr, Found);
-        finally
-            QueryEndSelection(Board, StoreFile, Saved);
+        Units := QueryUnit(Board);
+        if Units = 'mil' then Expr := ExprMil else Expr := ExprMM;
+        Expr := QueryLayerNames(Board, Expr);
+        Err := RunBoardQuery(Board, Expr, Found);
+        if Err <> '' then
+        begin
+            Result := 'ERROR: Altium could not evaluate the expression: ' + Err;
+            Exit;
         end;
         QueryKeepInArea(Board, Found, Area);
         NoNet := 0;
@@ -5532,7 +5854,6 @@ begin
         Result := BuildJSONObject(Props);
     finally
         Found.Free;
-        Saved.Free;
         Items.Free;
         Kinds.Free;
         Counts.Free;
@@ -5595,18 +5916,16 @@ end;
 // which_rule: the rule of RuleName that applies to the one object ExprA
 // matches, or between it and the one ExprB matches with the distance between
 // them, and whether they pass it. ExprB is empty for a one-object kind.
-// AreaA and AreaB keep the objects touching them. StoreFile keeps the user's
-// selection while the queries run.
-function WhichRule(ExprAMM, ExprAMil, ExprBMM, ExprBMil, RuleName, AreaA, AreaB, StoreFile: String): String;
+// AreaA and AreaB keep the objects touching them.
+function WhichRule(ExprAMM, ExprAMil, ExprBMM, ExprBMil, RuleName, AreaA, AreaB: String): String;
 var
     Board     : IPCB_Board;
     A, B      : TInterfaceList;
-    Saved     : TInterfaceList;
     Rule      : IPCB_Rule;
     Violation : IPCB_Violation;
     Kind      : Integer;
     Unary     : Boolean;
-    Units     : String;
+    Units, Err : String;
     Props     : TStringList;
 begin
     Board := GetBoardSafe(0);
@@ -5634,21 +5953,20 @@ begin
     end;
     A := TInterfaceList.Create;
     B := TInterfaceList.Create;
-    Saved := TInterfaceList.Create;
     Props := TStringList.Create;
     try
-        QuerySaveSelection(Board, StoreFile, Saved);
-        try
-            Units := QueryUnit(Board);
-            if Units = 'mil' then RunBoardQuery(Board, QueryLayerNames(Board, ExprAMil), A)
-            else RunBoardQuery(Board, QueryLayerNames(Board, ExprAMM), A);
-            if not Unary then
-            begin
-                if Units = 'mil' then RunBoardQuery(Board, QueryLayerNames(Board, ExprBMil), B)
-                else RunBoardQuery(Board, QueryLayerNames(Board, ExprBMM), B);
-            end;
-        finally
-            QueryEndSelection(Board, StoreFile, Saved);
+        Units := QueryUnit(Board);
+        if Units = 'mil' then Err := RunBoardQuery(Board, QueryLayerNames(Board, ExprAMil), A)
+        else Err := RunBoardQuery(Board, QueryLayerNames(Board, ExprAMM), A);
+        if (Err = '') and (not Unary) then
+        begin
+            if Units = 'mil' then Err := RunBoardQuery(Board, QueryLayerNames(Board, ExprBMil), B)
+            else Err := RunBoardQuery(Board, QueryLayerNames(Board, ExprBMM), B);
+        end;
+        if Err <> '' then
+        begin
+            Result := 'ERROR: Altium could not evaluate the expression: ' + Err;
+            Exit;
         end;
         QueryKeepInArea(Board, A, AreaA);
         QueryKeepInArea(Board, B, AreaB);
@@ -5707,7 +6025,6 @@ begin
     finally
         A.Free;
         B.Free;
-        Saved.Free;
         Props.Free;
     end;
 end;
@@ -6771,8 +7088,8 @@ end;
 // handle: the spatial iterator can return an object twice, while two
 // identical objects are two). Complete goes False once Items holds Limit
 // records, and the search stops there.
-procedure GeoCollect(Prim: IPCB_Primitive; Rec: String; Items, Seen: TStringList; Limit: Integer;
-                     var Total: Integer; var Complete: Boolean);
+procedure GeoCollect(Prim: IPCB_Primitive; Rec: String; PlainTail: String; Items, Seen: TStringList;
+                     Limit: Integer; var Total: Integer; var Complete: Boolean);
 var
     Key : String;
 begin
@@ -6781,7 +7098,10 @@ begin
     if Seen.IndexOf(Key) >= 0 then Exit;
     Seen.Add(Key);
     Total := Total + 1;
-    Items.Add('"' + JSONEscapeString(Rec) + '"');
+    // PlainTail is text of digits and separators only (a region's contours,
+    // which can be megabytes): it needs no escaping, and escaping reads
+    // every character
+    Items.Add('"' + JSONEscapeString(Rec) + PlainTail + '"');
     if Items.Count >= Limit then Complete := False;
 end;
 
@@ -6809,32 +7129,45 @@ begin
         R := Prim.BoundingRectangle;
         if (R.Left <= X2) and (R.Right >= X1) and (R.Bottom <= Y2) and (R.Top >= Y1) then
             if (Prim.ObjectId <> ePolyObject) or GeoPolygonTouchesBox(Prim, X1, Y1, X2, Y2) then
-                GeoCollect(Prim, GeoRecord(Prim), Items, Seen, Limit, Total, Complete);
+                GeoCollect(Prim, GeoRecord(Prim), '', Items, Seen, Limit, Total, Complete);
         Prim := It.NextPCBObject;
     end;
     Board.BoardIterator_Destroy(It);
 end;
 
 // A region's outline for drawing: its contours joined by '~', each 's:' (solid)
-// or 'h:' (hole) followed by x,y points joined by ';'
+// or 'h:' (hole) followed by x,y points joined by ';'. Each contour is
+// fetched once and its points are joined through a string list: fetching
+// the contour again for every point and adding to one string point by point
+// took minutes on a board with large pours.
 function GeoContours(Region: IPCB_Region): String;
 var
-    GP   : IDispatch;
-    K, I : Integer;
-    Part : String;
+    GP, C  : IDispatch;
+    K, I, N : Integer;
+    Part   : String;
+    Points : TStringList;
 begin
     Result := '';
-    GP := Region.GeometricPolygon;
-    for K := 0 to GP.Count - 1 do
-    begin
-        if GP.IsHole(K) then Part := 'h:' else Part := 's:';
-        for I := 0 to GP.Contour(K).Count - 1 do
+    Points := TStringList.Create;
+    try
+        GP := Region.GeometricPolygon;
+        for K := 0 to GP.Count - 1 do
         begin
-            if I > 0 then Part := Part + ';';
-            Part := Part + IntToStr(GP.Contour(K).x(I)) + ',' + IntToStr(GP.Contour(K).y(I));
+            C := GP.Contour(K);
+            N := C.Count;
+            Points.Clear;
+            for I := 0 to N - 1 do
+                Points.Add(IntToStr(C.x(I)) + ',' + IntToStr(C.y(I)));
+            // the list's text is its lines, each ended by a line break
+            Part := StringReplace(Points.Text, #13#10, ';', REPLACEALL);
+            if (Length(Part) > 0) and (Copy(Part, Length(Part), 1) = ';') then
+                Part := Copy(Part, 1, Length(Part) - 1);
+            if GP.IsHole(K) then Part := 'h:' + Part else Part := 's:' + Part;
+            if K > 0 then Result := Result + '~';
+            Result := Result + Part;
         end;
-        if K > 0 then Result := Result + '~';
-        Result := Result + Part;
+    finally
+        Points.Free;
     end;
 end;
 
@@ -6880,7 +7213,7 @@ var
     Prim  : IPCB_Primitive;
     LayerIt : IPCB_LayerObjectIterator;
     Items, Props, Stack, Seen : TStringList;
-    Rec   : String;
+    Rec, Tail : String;
     Total : Integer;
     Complete : Boolean;
 begin
@@ -6903,12 +7236,13 @@ begin
         while (Prim <> nil) and Complete do
         begin
             Rec := '';
+            Tail := '';
             if GeoTouchesBox(Prim, X1, Y1, X2, Y2) and (IncludeHidden or not GeoHidden(Prim)) then
                 Rec := GeoRecord(Prim);
             // For drawing: the outline of a region, not just its bounds
             if Shapes and (Rec <> '') and (Prim.ObjectId = eRegionObject) then
-                Rec := Rec + '|' + GeoContours(Prim);
-            GeoCollect(Prim, Rec, Items, Seen, Limit, Total, Complete);
+                Tail := '|' + GeoContours(Prim);
+            GeoCollect(Prim, Rec, Tail, Items, Seen, Limit, Total, Complete);
             Prim := It.NextPCBObject;
         end;
         Board.SpatialIterator_Destroy(It);
