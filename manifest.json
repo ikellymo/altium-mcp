@@ -254,6 +254,10 @@
       "description": "Add tracks and arcs at any angle, vias, fills, regions, cutouts and polygon pours in one undo step, all checked first; can move and rename nets to repeat a layout"
     },
     {
+      "name": "apply_layout_plan",
+      "description": "Carry out a layout plan file on a PCB in one undo step: delete the old copper it names, move parts, add tracks, vias and pours; changes nothing when the board no longer matches the plan"
+    },
+    {
       "name": "get_unrouted_connections",
       "description": "List the connections still to be routed for some components, nets or the whole board, naming the pads at each end, with no DRC limit"
     },

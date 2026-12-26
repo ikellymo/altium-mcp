@@ -5789,6 +5789,70 @@ MUTATING_COMMANDS.add("place_copper")
 
 
 @_tool()
+async def apply_layout_plan(ctx: Context, plan_file: str, dry_run: bool = False, save: bool = False,
+                            island_area_mm2: float = 0.5, timeout_seconds: int = 600,
+                            background: bool = False) -> str:
+    """
+    Carry out a layout plan on a PCB: delete the old copper it names, move
+    parts, add tracks, vias and polygon pours, repour, analyze the nets, all
+    in one undo step. The plan is a JSON file made outside Altium, e.g. by
+    the pcb_layout toolkit (altium-automation), so a whole re-routed area
+    goes in without copying coordinates through a script.
+
+    Nothing is changed when the plan is not valid, or when a net, a part or
+    any object to delete is not on the board exactly as the plan has it:
+    then the board has changed since the plan was made (save it and make the
+    plan again). Parts turn in steps of 90 degrees and are checked by two
+    pads after the move. Fixed: vias go from top to bottom; pours are solid
+    and drop dead copper. The server's snapshot allows rollback.
+
+    Altium's rules still decide how pours meet pads: read the result's
+    "POUR ... has n pieces" notes and run get_unrouted_connections, or check
+    the saved file with the toolkit.
+
+    Args:
+        plan_file (str): Full path of the plan (.json). Format: see
+            server/layout_plan.py. Lengths in mm from the board origin,
+            layers as Altium layer ids (Top 1, Bottom 32).
+        dry_run (bool): Only check: everything the plan needs is found and
+            counted, nothing changes.
+        save (bool): Save the board afterwards.
+        island_area_mm2 (float): Pieces of a pour smaller than this are
+            dropped (default 0.5; Altium's own default of 2500 sq mils also
+            drops small pours that are wanted).
+        timeout_seconds (int): How long to wait (default 600).
+        background (bool): Return a job_id at once; see get_job.
+
+    Returns:
+        str: JSON with counts (what the plan asks for), result (what was
+             done, or why nothing was) and the snapshot's run_id for
+             rollback_altium_script.
+    """
+    import layout_plan
+
+    path = long_path(plan_file)
+    if not path.lower().endswith(".json") or not os.path.isfile(path):
+        return json.dumps({"success": False, "error": f"not a plan file: {path}"})
+    if background and not mcp_extras.IN_JOB.get():
+        return json.dumps(JOBS.start(
+            "apply_layout_plan",
+            lambda: apply_layout_plan(ctx, path, dry_run, save, island_area_mm2, timeout_seconds, False),
+            progress=lambda: mcp_extras.tail_lines(_SANDBOX_RUN["log"]) if _SANDBOX_RUN["log"] else []),
+            indent=2)
+    try:
+        plan, _ = layout_plan.load(path)
+        script, counts = layout_plan.script(plan, dry_run, save, island_area_mm2)
+    except (layout_plan.PlanError, OSError, UnicodeDecodeError, TypeError, AttributeError) as e:
+        return json.dumps({"success": False, "error": f"Nothing was changed: {e}"})
+    out = json.loads(await run_altium_script(ctx, script, timeout_seconds, snapshot=[] if dry_run else [plan["board"]]))
+    text = out.get("result") or ""
+    done = bool(out.get("success")) and text.startswith("DRY RUN" if dry_run else "DONE")
+    clean = done and "NOT WHERE PLANNED" not in text
+    keep = {k: out[k] for k in ("error", "altium_message", "last_step_reached", "problems", "snapshot", "run_file") if k in out}
+    return json.dumps({"success": clean, "counts": counts, "result": text, **keep}, indent=2)
+
+
+@_tool()
 async def get_unrouted_connections(ctx: Context, designators: list = None, nets: list = None, area: list = None,
                                    margin_mils: float = 40, max_connections: int = 200,
                                    board_path: str = "") -> str:
