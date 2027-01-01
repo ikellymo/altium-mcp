@@ -346,3 +346,74 @@ Format: date | task | what was painful | what a tool/skill should do
 ## 2026-12-26: clearance rule by script
 - `PCBRuleFactory(eRule_Clearance)` with NetScope := eNetScope_AnyNet and Gap works. Adding it started the live check of the whole board and took longer than 55 s:
   the call timed out, but the rule was complete. Run rule changes with background=True. Undo still worked afterwards (tested).
+
+## 2026-12-29: schematic edits by script
+- `Doc.RemoveSchObject(List1.Objects[k])` does nothing, without an error: an object kept in a TStringList isn't the object any more. Find it again with an iterator and remove it at once.
+- **Unique IDs:** `Replicate` keeps the ID of the original, so set a new one before registering. An ID that another sheet of the project already uses is refused silently. A copied
+  sheet file gets new IDs when it is added to the project, so its placed parts lose their link to the board; repair by setting `SourceUniqueId` on the PCB parts.
+- `SchServer.LoadComponentFromLibrary(ref, path)` works for our library. Set `SourceLibraryName` afterwards ("*" otherwise).
+- **Values on repeated sheets can come from sheet-symbol parameters** (`=R1_VAL`). The library reference then shows the wrong value: read the Comment or the part number, never the
+  library reference. This caused one wrong finding (ABS_ADC_TAP) and one needless change, undone.
+- `preview_eco` after every sheet found all of this before anything was saved. Wanted: `max_per_kind=0` for the summary alone; its full lists are long.
+
+## 2026-12-30: Update PCB on the NXP board, then a new arrangement (Claude)
+- **Copied parts keep their hidden ID.** Parts copied on the board by script keep the original's `UniqueId`. The real Update PCB then wants to delete and re-add them (D106, MH16, R167, R168), and
+  `preview_eco` doesn't notice. Fix: give the copy a new `UniqueId`. Wanted: `preview_eco` reports two parts with one ID.
+- **Compile stays old after scripted changes.** Parts removed or footprints changed by script stay in the compile until the sheet is closed and opened again. `preview_eco` is right after that.
+- **"Footprint Not Found" right after a new footprint.** Altium looks parts up in a list that is only read when a library is installed. Installing a copy under another path helps; so does a restart.
+- **Update PCB renames loose copper.** When a pad grows and touches old tracks, those tracks take its net (VBAT_PWR became PIN_TP_KL15 on 69 pieces). Take the right nets from the file saved before the update.
+- The update dialogs had to be clicked by hand (Manual Component Links, Perform Update, Validate, Execute). Wanted: `execute_eco(project, exclude=["add_rooms"])`.
+- Notes on sheets: a script with (id, old text, new text) that counts its hits before saving changed 17 notes on 4 sheets in 2 seconds. Worth a tool `edit_notes`.
+
+### Toolkit (`layout/pcb_layout`)
+- **Whole-board routing was slow** (5 minutes a pass) because each cell was visited up to 9 times. `router_core.cpp` now expands a state once and enters a cell at most twice; a pass takes
+  60 to 120 s for 289 nets. `BigRouter(window=...)` limits how far a net may stray; `straight=True` looks for the path with the fewest bends.
+- The faster search leaves many small jogs. A second pass over every net alone, with bends expensive, removes them.
+- `boardcheck` has a new check, `loose_vias`: vias that touch copper on one layer only.
+- A setting in the shared search library (`setwin`) stayed active after a run and would have limited the next, larger board. `tests/test_touchup.py` found it. Settings are now reset after every search.
+- Parts with several pads and no unique pin (mounting holes) can't be placed by "first pad": MH17 / MH18 landed 2.4 mm off. Use the big hole, and compare every part with the plan afterwards.
+- `get_screenshot` on the board timed out while the DRC markers were on it.
+- **"Selective solder" distance wasn't part of the placement check.** Small capacitors ended up 0.26 mm from connector pins. Check it before routing.
+
+## 2026-12-30, evening: spacing, silkscreen and covered vias on the NXP board (Claude)
+- **Covering vias:** `SetState_IsTenting_Top` and `IsTenting_Top := True` have no effect, without an error. A SolderMaskExpansion rule for `IsVia And Not InAnyComponent` with expansion -1 mm
+  works. Check with `FindDominantRuleForObject`.
+- **Reading `Rule.Priority` inside a rule iterator never ends.** Collect the rules first.
+- **DelphiScript doesn't distinguish `b` and `B`:** two variables became one and the script didn't compile. The lint could report it.
+- **Moving designators:** set size and rotation first, with BeginModify / EndModify and NameAutoPosition on manual, and only then move by the middle of the BoundingRectangle, in two passes.
+  In one step, 126 of them landed in the wrong place.
+- **`Polygon.CopperPourInvalidate` doesn't exist.** `Poured := False`, then `Rebuild` in the order of PourIndex. Start at 0: small pours can have an index of 1 to 42.
+- **Deleting many tracks joins their neighbours.** Altium merges collinear tracks and one piece can get lost. Compare the copper of the saved file with the plan and add what is missing.
+- **Text and silkscreen lines aren't part of a layout plan.** 671 labels and 391 lines had to be typed into scripts. Wanted: `texts` and `silk_lines` in `apply_layout_plan`.
+- **Minimum solder mask sliver rule:** the property is `MinSolderMaskSliver` (found by trying names; it isn't in our notes). `create_pcb_rule` doesn't offer this kind.
+- **A script that moves labels should count its hits** and list every text with its box afterwards, so the result can be checked against pads and the isolation gap outside Altium.
+
+### Toolkit (`layout/pcb_layout`)
+- New: `silkscreen.py` (places labels on a copy of the board), `rework.py` (routes again only what has to move), `assembly.py` (assembly drawing as PDF). Tests for the first two.
+- The clearance class for fine-pitch pins comes from the caller. Forgetting it blocked every pin of the ICs and looked like a lack of room.
+- New check in `boardcheck`: `vias_in_pads`. One via had ended up in a pad after the parts moved, and neither Altium's DRC nor `boardcheck` reported it.
+- **Read what the net antenna rule lists.** Two of its "stubs" were 8 to 10 mm of dead trace to a header that no longer exists.
+- `Min` and `Max` seem to round to whole numbers in DelphiScript: a comparison with them in mm failed, the same one in internal units worked. Not looked into further.
+- Straightening made two power tracks narrower. Compare widths before and after.
+
+## 2026-12-31 (afternoon), replacing a part and changing nets by script
+- **A pad that changes its net keeps its old place in Altium's connection list.** The saved file is right, but DRC reports it as unrouted under the old net. Setting the net again, `CleanNet` and `AnalyzeNet` don't help. Save, close and open the board: then it is right.
+- **After changing a pad's net, check the old copper around that pad too**, not only the new tracks. A via that was allowed at 0.1 mm (same net) became a clearance error in seven cells. `boardcheck` on the saved file found it.
+- **Footprint swap without Update PCB:** remove the old primitives from the component, `Replicate` those of a part with the wanted footprint, turn and move them, set the pad nets, then Pattern, SourceLibReference, FootprintDescription and Comment. The component keeps its unique ID, so `preview_eco` shows no difference.
+- **Moving a designator:** `ChangeNameAutoposition(eAutoPos_Manual)`, then `MoveToXY` on `Comp.Name` between BeginModify and EndModify. Setting NameAutoPosition and XLocation / YLocation looked right in the script but came back at the automatic place after reopening.
+- **Variants can't be written by script** (no method found). Save the project from Altium, edit the `[ProjectVariant]` section, close the project and its documents by script, open it again. When Altium shortens the list it lowers `VariationCount` but leaves the old rows behind: remove them.
+- **`run_drc` returns every rule each time**, about 40 kB even with a filter: an option for "only rules with violations" would help.
+- **`edit_schematic` `replace_component`** with a .SchLib worked well: unique ID, place and wires stayed.
+
+## 2026-12-31 (evening), moving 145 parts on a copy and routing again
+- **"No conflicts" from `rework` wasn't the whole truth.** A net whose pads are joined by a pour has nothing to route, so its loose vias were neither routed
+  nor treated as obstacles: new tracks went through the HS_SMALL ground vias. Fixed in `rework.py`, with a test that fails on the old version.
+- **The router only answers for the nets it moves.** Copied cell copper on other pads, pours that touch, and plane pads without a via only showed up in a check
+  of all copper. New: `copycheck.compare(before, after)`.
+- **Wide nets came back at 0.2 mm** (11 nets, for example 3V3_GATE and BRAKE_A_FEED). Pass today's width in `width=`, and put the original path back where it still fits.
+  `copycheck.thinner()` reports it.
+- **Parts that move lose their plane vias.** New: `planevias.add_vias()`.
+- **Copying a cell at a pitch equal to its width leaves no gap between neighbouring pours.** Trim the pours of the cell before copying.
+- **Two fine-pitch pins side by side deadlock the router** when a pad sits close above them: on the 0.1 mm grid there is one legal solution it doesn't find.
+  Lock the original exits or draw them by hand. `rework` now names the last nets in conflict and stops when 80 passes bring nothing.
+- Body-to-body checks of a placement miss pads on other pads and pads on high-current copper. Check both before routing.
